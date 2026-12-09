@@ -1,4 +1,5 @@
 import { createCanvas, GlobalFonts, loadImage, type Image, type SKRSContext2D } from "@napi-rs/canvas";
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 for (const file of ["Lato-Regular.ttf", "Lato-Bold.ttf"]) {
@@ -25,6 +26,7 @@ export type LevelCardData = ProfileCardData & {
   levelXpRequired: number;
   xpNeeded: number;
   averageXpPerMinute?: number;
+  badgeIcons?: string[];
 };
 
 const collectibleCache = new Map<string, Promise<Image | null>>();
@@ -96,7 +98,7 @@ function prominentColor(image: Image) {
   return `rgb(${Math.round(winner.red / winner.count)}, ${Math.round(winner.green / winner.count)}, ${Math.round(winner.blue / winner.count)})`;
 }
 
-async function renderProfileCard(data: ProfileCardData, label: string, welcome: boolean) {
+async function renderProfileCard(data: ProfileCardData, label: string, welcome: boolean, badgeWidth = 0) {
   // Discord nameplates are only 672×126. A 1008×189 card keeps their exact
   // 5.33:1 ratio while limiting enlargement to 1.5× to avoid visible blur.
   const width = 1008;
@@ -171,7 +173,7 @@ async function renderProfileCard(data: ProfileCardData, label: string, welcome: 
   ctx.font = "700 31px Card Sans";
   const username = welcome ? data.username : data.username.charAt(0).toUpperCase() + data.username.slice(1);
   const displayName = username.length > 24 ? `${username.slice(0, 23)}…` : username;
-  ctx.fillText(displayName, 180, welcome ? 95 : 75);
+  ctx.fillText(displayName, 180, welcome ? 95 : 75, badgeWidth ? width - 180 - badgeWidth - 24 : undefined);
   ctx.shadowBlur = 0;
   return { canvas, ctx, profileColor };
 }
@@ -187,8 +189,32 @@ export async function renderMemberCard(data: ProfileCardData, serverName: string
   return canvas.encode("png");
 }
 
+export function badgeIconSource(emoji: string) {
+  if (/^\d+$/.test(emoji)) return `https://cdn.discordapp.com/emojis/${emoji}.png?size=64`;
+  const points = Array.from(emoji, char => char.codePointAt(0)!.toString(16).padStart(4, "0"));
+  const paths = [points, points.filter(point => point !== "fe0f")].map(sequence => fileURLToPath(
+    new URL(`../node_modules/emoji-datasource-twitter/img/twitter/64/${sequence.join("-")}.png`, import.meta.url)
+  ));
+  return paths.find(path => existsSync(path));
+}
+
 export async function renderLevelCard(data: LevelCardData): Promise<Buffer> {
-  const { canvas, ctx, profileColor } = await renderProfileCard(data, data.systemName, false);
+  const sources = (data.badgeIcons ?? []).slice(0, 3).map(badgeIconSource).filter(source => source !== undefined);
+  const icons = (await Promise.all(sources.map(cachedImage))).filter(icon => icon !== null);
+  const badgeSize = 34, badgeGap = 8, badgeMargin = 24;
+  const badgeWidth = icons.length ? badgeMargin + icons.length * (badgeSize + badgeGap) - badgeGap : 0;
+  const { canvas, ctx, profileColor } = await renderProfileCard(data, data.systemName, false, badgeWidth);
+
+  icons.forEach((icon, index) => {
+    const x = canvas.width - badgeWidth + index * (badgeSize + badgeGap);
+    const y = 44;
+    roundedRect(ctx, x, y, badgeSize, badgeSize, 8);
+    ctx.fillStyle = "#101010bb";
+    ctx.fill();
+    const scale = 26 / Math.max(icon.width, icon.height);
+    const width = icon.width * scale, height = icon.height * scale;
+    ctx.drawImage(icon, x + (badgeSize - width) / 2, y + (badgeSize - height) / 2, width, height);
+  });
 
   ctx.fillStyle = "#ffffff";
   ctx.font = "700 17px Card Sans";

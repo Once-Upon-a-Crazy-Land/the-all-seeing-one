@@ -22,9 +22,9 @@ Object.assign(process.env, {
 
 const { startWeb } = await import("./web.js");
 const previewServers = [
-  { id: "100000000000000001", name: "Local Test Server", memberCount: 18 },
-  { id: "100000000000000101", name: "Economy Workshop", memberCount: 42 },
-  { id: "100000000000000201", name: "Creator Studio", memberCount: 7 }
+  { id: "100000000000000001", name: "Local Test Server", memberCount: 18, iconPath: "/images/gear.png" },
+  { id: "100000000000000101", name: "Economy Workshop", memberCount: 42, iconPath: "/images/cart.png" },
+  { id: "100000000000000201", name: "Creator Studio", memberCount: 7, iconPath: "/images/levels.png" }
 ];
 
 if (previewPremium) {
@@ -55,6 +55,7 @@ startWeb(previewServers.map(server => {
   return {
     ...server,
     icon: null,
+    iconURL: () => server.iconPath,
     channels: { cache: new Collection(channels.map(channel => [channel.id, channel])), fetch: async () => null },
     roles: { cache: new Collection(roles.map(role => [role.id, role])) },
     emojis: { cache: new Collection() },

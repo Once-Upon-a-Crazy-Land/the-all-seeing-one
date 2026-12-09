@@ -95,6 +95,7 @@ db.exec(`
     system_id INTEGER NOT NULL,
     level INTEGER NOT NULL,
     role_id TEXT NOT NULL,
+    replace_previous INTEGER NOT NULL DEFAULT 0 CHECK (replace_previous IN (0, 1)),
     PRIMARY KEY (system_id, level),
     FOREIGN KEY (system_id) REFERENCES leveling_systems(id) ON DELETE CASCADE
   );
@@ -151,6 +152,7 @@ db.exec(`
     stock INTEGER NOT NULL DEFAULT 0,
     listed INTEGER NOT NULL DEFAULT 1,
     inventory_item INTEGER NOT NULL DEFAULT 1,
+    is_badge INTEGER NOT NULL DEFAULT 0 CHECK(is_badge IN (0,1)),
     usable INTEGER NOT NULL DEFAULT 1,
     sellable INTEGER NOT NULL DEFAULT 1,
     expires_at TEXT,
@@ -182,9 +184,20 @@ db.exec(`
     user_id TEXT NOT NULL,
     item_id INTEGER NOT NULL,
     quantity INTEGER NOT NULL DEFAULT 0,
+    badge_slot INTEGER CHECK(badge_slot BETWEEN 1 AND 3),
     PRIMARY KEY (guild_id, user_id, item_id),
     FOREIGN KEY (item_id) REFERENCES economy_shop_items(id) ON DELETE CASCADE
   );
+  CREATE TABLE IF NOT EXISTS economy_level_rewards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    economy_system_id INTEGER NOT NULL REFERENCES economy_systems(id) ON DELETE CASCADE,
+    level INTEGER NOT NULL CHECK(level > 0),
+    source_leveling_system_id INTEGER,
+    source_role_id TEXT,
+    item_id INTEGER REFERENCES economy_shop_items(id) ON DELETE CASCADE,
+    amount INTEGER NOT NULL CHECK(amount > 0)
+  );
+  CREATE INDEX IF NOT EXISTS economy_level_rewards_economy ON economy_level_rewards(economy_system_id);
   CREATE TABLE IF NOT EXISTS economy_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id TEXT NOT NULL,
@@ -200,6 +213,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS system_progress_leaderboard ON system_progress(system_id, xp DESC);
   CREATE INDEX IF NOT EXISTS xp_events_member_time ON xp_events(system_id, user_id, earned_at);
 `);
+
+const rewardColumns = db.prepare("PRAGMA table_info(system_roles)").all() as Array<{ name: string }>;
+if (!rewardColumns.some(column => column.name === "replace_previous")) {
+  db.exec("ALTER TABLE system_roles ADD COLUMN replace_previous INTEGER NOT NULL DEFAULT 0 CHECK (replace_previous IN (0, 1))");
+}
 
 // Store expanded message filters separately so existing constrained databases
 // can migrate without rebuilding the leveling systems table.
@@ -276,10 +294,41 @@ const shopItemColumns = db.prepare("PRAGMA table_info(economy_shop_items)").all(
 if (!shopItemColumns.some(column => column.name === "deactivation_reason")) {
   db.exec("ALTER TABLE economy_shop_items ADD COLUMN deactivation_reason TEXT");
 }
+if (!shopItemColumns.some(column => column.name === "is_badge")) {
+  db.exec("ALTER TABLE economy_shop_items ADD COLUMN is_badge INTEGER NOT NULL DEFAULT 0 CHECK(is_badge IN (0,1))");
+}
+const inventoryColumns = db.prepare("PRAGMA table_info(economy_inventory)").all() as Array<{ name: string }>;
+if (!inventoryColumns.some(column => column.name === "badge_slot")) {
+  db.exec("ALTER TABLE economy_inventory ADD COLUMN badge_slot INTEGER CHECK(badge_slot BETWEEN 1 AND 3)");
+}
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS economy_inventory_badge_slots
+  ON economy_inventory(guild_id, user_id, badge_slot) WHERE badge_slot IS NOT NULL`);
 
 const economySystemColumns = db.prepare("PRAGMA table_info(economy_systems)").all() as Array<{ name: string }>;
 if (!economySystemColumns.some(column => column.name === "deleted")) {
   db.exec("ALTER TABLE economy_systems ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
+}
+
+const economyRewardColumns = db.prepare("SELECT name FROM pragma_table_info('economy_level_rewards')");
+const rewardColumnNames = () => new Set(economyRewardColumns.all().map(column => column.name));
+const initialRewardColumns = rewardColumnNames();
+if (!initialRewardColumns.has("source_leveling_system_id") || !initialRewardColumns.has("source_role_id") || initialRewardColumns.has("leveling_system_id")) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const columns = rewardColumnNames();
+    if (!columns.has("source_leveling_system_id")) db.exec("ALTER TABLE economy_level_rewards ADD COLUMN source_leveling_system_id INTEGER");
+    if (!columns.has("source_role_id")) db.exec("ALTER TABLE economy_level_rewards ADD COLUMN source_role_id TEXT");
+    if (columns.has("leveling_system_id")) {
+      db.exec(`UPDATE economy_level_rewards AS reward SET source_leveling_system_id=reward.leveling_system_id,
+        source_role_id=(SELECT role_id FROM system_roles WHERE system_id=reward.leveling_system_id AND level=reward.level)
+        WHERE reward.source_leveling_system_id IS NULL AND reward.leveling_system_id IS NOT NULL`);
+      db.exec("DROP INDEX IF EXISTS economy_level_rewards_milestone; ALTER TABLE economy_level_rewards DROP COLUMN leveling_system_id");
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export type GuildSettings = {

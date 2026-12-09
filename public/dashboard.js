@@ -12,7 +12,7 @@ let economySaveTimer;
 let toastTimer;
 let leaderboardSearchTimer;
 let economyLeaderboardSearchTimer;
-let editingShopItemId=null;
+let shopItemEditor=null;
 let leaderboardRequestId=0;
 const globalEmojis=[
   {id:'1553368966850813963',name:'crazygears',animated:false,global:true,url:'https://cdn.discordapp.com/emojis/1553368966850813963.webp?size=64&quality=lossless'},
@@ -39,7 +39,7 @@ async function request(url, options) {
     if(response.status===404)throw new Error('This dashboard feature is unavailable on the server. Refresh and try again.');
     throw new Error('The dashboard server returned an unexpected response. Try again.');
   });
-  if(!response.ok)throw Object.assign(new Error(json?.error||'The dashboard request failed. Try again.'), { code: json?.code });
+  if(!response.ok)throw Object.assign(new Error(json?.error||'The dashboard request failed. Try again.'), { code: json?.code, action: json?.action });
   if(economySave){
     const system=state.data?.economySystems?.find(entry=>entry.id===state.economySystemId);
     if(system)Object.assign(system,{currency_symbol:json.currencySymbol,starting_balance:json.startingBalance,max_cash_balance:json.maxCashBalance,max_bank_balance:json.maxBankBalance,config:json.config});
@@ -65,6 +65,7 @@ function renderModuleStatuses(){
     badge.hidden=!data;
     badge.classList.toggle('is-enabled',!!data&&enabled);
   });
+  syncEconomyLevelRewardAvailability();
 }
 
 const pendingModuleChanges = new WeakMap();
@@ -129,22 +130,245 @@ function renderSystemSelect() {
 }
 function updateActivityCommandFields(){const active=String(state.data?.economy?.config?.activityCommandsEnabled)==='true';for(const key of ['dailyMin','dailyMax','workMin','workMax','streakBonus']){const field=document.querySelector(`[data-economy-key="${key}"]`);if(!field)continue;field.disabled=!active;const label=field.closest('label');label.classList.toggle('activity-setting-disabled',!active);label.title=active?'':'Enable activity commands in System settings to edit this reward.'}}
 function renderEconomy(){const economy=state.data.economy||{},savedSymbol=economy.currencySymbol||'',emojiMatch=savedSymbol.match(/^<a?:[^:]+:(\d+)>$/),emoji=emojiMatch&&availableCurrencyEmojis().find(e=>e.id===emojiMatch[1]),selected=emoji||(!savedSymbol?globalEmojis[1]:null),symbol=selected?`<${selected.animated?'a':''}:${selected.name}:${selected.id}>`:savedSymbol;$('#currency-symbol').value=symbol;$('#currency-symbol').dataset.emojiId=selected?.id||'';$('#starting-balance').value=String(economy.startingBalance??0);$('#max-cash-balance').value=String(economy.maxCashBalance??1000000);$('#max-bank-balance').value=String(economy.maxBankBalance??1000000);$('#money-audit-channel').innerHTML='<option value="">Disabled</option>'+state.data.channels.map(c=>`<option value="${c.id}"># ${escapeHtml(c.name)}</option>`).join('');$('#money-audit-channel').value=economy.moneyAuditChannelId||'';document.querySelectorAll('[data-options]').forEach(select=>{const items=select.dataset.options==='roles'?state.data.roles:state.data.channels,prefix=select.dataset.options==='roles'?'@ ':'# ',first=select.options[0]?.outerHTML||'';select.innerHTML=first+items.map(item=>`<option value="${item.id}">${prefix}${escapeHtml(item.name)}</option>`).join('')});document.querySelectorAll('[data-economy-key]').forEach(field=>{const value=economy.config?.[field.dataset.economyKey];field.value=value!==undefined&&value!==null?String(value):field.tagName==='SELECT'?field.options[0]?.value||'':field.defaultValue});$('#emoji-search').value='';renderEmojiGrid();updateCurrencyPreview();restoreEmptyEconomyNumbers();updateActivityCommandFields()}
-function showEconomyPage(name){document.querySelectorAll('.economy-page').forEach(page=>page.classList.toggle('hidden',page.dataset.economyPage!==name));document.querySelectorAll('.economy-child').forEach(button=>button.classList.toggle('active',button.dataset.economyPage===name));const active=[...document.querySelectorAll('.economy-child')].find(button=>button.dataset.economyPage===name);$('#title').textContent=active?.textContent||'Economy';$('#crumb').textContent='DASHBOARD / ECONOMY / '+(active?.textContent||name).toUpperCase();if(name==='general')return loadEconomyLeaderboard(1)}
+function showEconomyPage(name){document.querySelectorAll('.economy-page').forEach(page=>page.classList.toggle('hidden',page.dataset.economyPage!==name));document.querySelectorAll('.economy-child').forEach(button=>button.classList.toggle('active',button.dataset.economyPage===name));const active=[...document.querySelectorAll('.economy-child')].find(button=>button.dataset.economyPage===name);$('#title').textContent=active?.textContent||'Economy';$('#crumb').textContent='DASHBOARD / ECONOMY / '+(active?.textContent||name).toUpperCase();if(name==='role-rewards')return renderEconomyLevelRewards();if(name==='general')return loadEconomyLeaderboard(1)}
+
+function syncEconomyLevelRewardAvailability() {
+  const { data, economySystemId } = state;
+  const levelsEnabled = data?.modules?.levels;
+  const system = data?.economySystems?.find(entry => entry.id === economySystemId);
+  const status = $('#economy-level-rewards-status');
+  status.textContent = !levelsEnabled ? 'Enable Levels to manage and award level rewards.'
+    : !data.modules.economy ? 'Enable Economy to award these rewards.'
+    : system?.enabled === 0 ? 'Enable this economy system to award these rewards.' : '';
+  status.classList.toggle('hidden', !status.textContent);
+  const levelsToggle = $('[data-module-toggle="levels"]');
+  const editorDisabled = !levelsEnabled || levelsToggle.disabled || !system;
+  const add = $('#economy-level-reward-add');
+  add.disabled = editorDisabled || !add.onclick;
+  document.querySelectorAll('.economy-level-reward fieldset').forEach(fields => {
+    fields.disabled = editorDisabled || fields.form.dataset.busy === 'true';
+  });
+}
+
+const economyLevelRewardWrites = new Map();
+
+function queueEconomyLevelRewardWrite(url, operation) {
+  const previous = economyLevelRewardWrites.get(url) ?? Promise.resolve();
+  const write = previous.then(operation).catch(error => showSaveToast(error.message, true)).finally(() => {
+    if (economyLevelRewardWrites.get(url) === write) economyLevelRewardWrites.delete(url);
+  });
+  economyLevelRewardWrites.set(url, write);
+  return write;
+}
+
+function economyLevelRewardForm(context, reward = null) {
+  const { data, systemId, url } = context;
+  const form = $('#economy-level-reward-row').content.firstElementChild.cloneNode(true);
+  const { level, type, itemId, amount, levelingSystemId } = form.elements;
+  const button = form.querySelector('button');
+  const items = data.shopItems.filter(item => item.inventory_item);
+  level.value = reward?.level ?? '';
+  amount.value = reward?.amount ?? '';
+  levelingSystemId.append(...data.systems.map(system => new Option(system.name, system.id)));
+  if (reward?.levelingSystemId && !data.systems.some(system => system.id === reward.levelingSystemId)) {
+    levelingSystemId.append(new Option('Leveling system unavailable', reward.levelingSystemId, false, false));
+  }
+  levelingSystemId.value = reward?.levelingSystemId ?? '';
+  itemId.replaceChildren(new Option(items.length ? 'Choose an item' : 'No inventory items', ''),
+    ...items.map(item => new Option(item.name, item.id)));
+  if (reward?.itemId && !items.some(item => item.id === reward.itemId)) {
+    const item = data.shopItems.find(item => item.id === reward.itemId);
+    itemId.append(new Option(`${item?.name ?? 'Item'} (inventory disabled)`, reward.itemId, false, false));
+  }
+  itemId.value = reward?.itemId ?? '';
+  type.value = reward?.itemId ? 'item' : 'currency';
+  type.options[1].disabled = !items.length && type.value !== 'item';
+  const updateType = () => {
+    const isItem = type.value === 'item';
+    const amountLabel = isItem ? 'Quantity' : 'Amount';
+    itemId.classList.toggle('hidden', !isItem);
+    itemId.disabled = !isItem;
+    amount.setAttribute('aria-label', amountLabel);
+    form.querySelector('.economy-reward-amount-label').textContent = amountLabel;
+  };
+  updateType();
+
+  const isCurrent = () => data === state.data && systemId === state.economySystemId && form.isConnected;
+  const payload = () => {
+    const item = type.value === 'item' ? Number(itemId.value) : null;
+    if (!form.checkValidity() || (item !== null && !items.some(entry => entry.id === item))) return null;
+    return {
+      level: level.valueAsNumber, itemId: item, amount: amount.valueAsNumber,
+      levelingSystemId: Number(levelingSystemId.value) || null
+    };
+  };
+  const setBusy = busy => {
+    form.dataset.busy = String(busy);
+    if (isCurrent()) syncEconomyLevelRewardAvailability();
+  };
+  const save = async (target, body) => {
+    if (reward && Object.keys(body).every(key => body[key] === reward[key])) return;
+    const result = await request(target, { method: reward ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (reward) Object.assign(reward, result);
+    else {
+      data.economyLevelRewards.push(result);
+      reward = result;
+    }
+    if (data === state.data) showSaveToast('Reward saved');
+  };
+
+  const saveChanges = event => {
+    if (form.querySelector('fieldset').disabled) return;
+    updateType();
+    const body = payload();
+    if (body) {
+      const target = reward ? `${url}/${reward.id}` : url;
+      const creating = !reward;
+      if (creating) setBusy(true);
+      void queueEconomyLevelRewardWrite(target, () => save(target, body)).finally(() => {
+        if (creating) setBusy(false);
+      });
+    } else if (reward && (event.target === level || event.target === amount)) {
+      const field = event.target;
+      if (!field.validity.valid) {
+        field.value = reward[field.name];
+        showSaveToast('Enter a positive whole number for the level and amount.', true);
+      }
+    }
+  };
+  form.addEventListener('change', saveChanges);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    saveChanges(event);
+  });
+
+  const removeRow = () => {
+    form.remove();
+    $('#economy-level-rewards-empty').classList.toggle('hidden', !!$('#economy-level-reward-list').childElementCount);
+    $('#economy-level-reward-add').focus();
+  };
+  button.addEventListener('click', () => {
+    if (!reward) return removeRow();
+    const target = `${url}/${reward.id}`;
+    setBusy(true);
+    void queueEconomyLevelRewardWrite(target, async () => {
+      await request(target, { method: 'DELETE' });
+      data.economyLevelRewards = data.economyLevelRewards.filter(entry => entry.id !== reward.id);
+      if (isCurrent()) removeRow();
+      if (data === state.data) showSaveToast('Reward removed');
+    }).finally(() => setBusy(false));
+  });
+  return form;
+}
+
+async function renderEconomyLevelRewards() {
+  const { data, guildId, economySystemId: systemId } = state;
+  const url = `/api/guilds/${guildId}/economy/systems/${systemId}/level-rewards`;
+  const add = $('#economy-level-reward-add'), list = $('#economy-level-reward-list');
+  add.onclick = null;
+  add.disabled = true;
+  list.replaceChildren();
+  $('#economy-level-rewards-empty').classList.add('hidden');
+  const pending = [...economyLevelRewardWrites].filter(([target]) => target === url || target.startsWith(url + '/'));
+  if (pending.length) await Promise.all(pending.map(([, write]) => write));
+  if (state.data !== data || state.economySystemId !== systemId || !systemId) return;
+
+  data.economyLevelRewards ??= [];
+  const rewards = data.economyLevelRewards.filter(reward => reward.systemId === systemId
+    && (reward.itemId === null || data.shopItems.some(item => item.id === reward.itemId)));
+  const context = { data, systemId, url };
+  add.onclick = () => {
+    const row = economyLevelRewardForm(context);
+    list.append(row);
+    $('#economy-level-rewards-empty').classList.add('hidden');
+    row.elements.level.focus();
+  };
+  list.replaceChildren(...rewards.map(reward => economyLevelRewardForm(context, reward)));
+  $('#economy-level-rewards-empty').classList.toggle('hidden', rewards.length > 0);
+  syncEconomyLevelRewardAvailability();
+}
 function renderEmojiCategoryNav(){const nav=$('#emoji-categories');if(!nav)return;nav.innerHTML='<button type="button" data-category="custom" title="Server and global emojis">⭐</button>'+Object.keys(unicodeEmojiGroups).map(name=>`<button type="button" data-category="${name}" title="${name}">${emojiCategoryIcons[name]||'•'}</button>`).join('')}
 function renderEmojiGrid(){const query=$('#emoji-search').value.trim().toLowerCase(),custom=availableCurrencyEmojis().filter(e=>!query||e.name.toLowerCase().includes(query)),groups=Object.entries(unicodeEmojiGroups).map(([name,items])=>[name,query?items.filter(item=>item.name.toLowerCase().includes(query)||item.keywords.some(keyword=>keyword.includes(query))):items]).filter(([,items])=>items.length);$('.emoji-picker-title').classList.add('hidden');const customHtml=custom.length?`<section class="emoji-group" id="emoji-group-custom"><h4>SERVER & GLOBAL EMOJIS</h4><div class="emoji-group-grid">${custom.map(e=>`<button type="button" data-id="${e.id}" title="${e.global?'Global emoji ':''}:${escapeHtml(e.name)}:"><img src="${escapeHtml(e.url)}" alt=":${escapeHtml(e.name)}:" loading="lazy"></button>`).join('')}</div></section>`:'',unicodeHtml=groups.map(([name,items])=>`<section class="emoji-group" id="emoji-group-${name}"><h4>${name.toUpperCase()}</h4><div class="emoji-group-grid">${items.map(item=>`<button type="button" data-unicode="${item.emoji}" title="${escapeHtml(item.name)}"><img src="/assets/emoji-twitter/${item.unified}.png" alt="${item.emoji}" loading="lazy"></button>`).join('')}</div></section>`).join('');$('#emoji-grid').innerHTML=customHtml+unicodeHtml;$('#emoji-empty').classList.toggle('hidden',custom.length+groups.length>0)}
 function currencyEmoji(symbol,selectedId=''){const match=symbol.match(/^<(a?):([^:]+):(\d+)>$/),id=selectedId||match?.[3],knownEmoji=id&&availableCurrencyEmojis().find(e=>e.id===id);if(knownEmoji)return knownEmoji;if(match)return{id:match[3],name:match[2],url:`https://cdn.discordapp.com/emojis/${match[3]}.${match[1]?'gif':'webp'}?size=64&quality=lossless`};const unicode=Object.values(unicodeEmojiGroups).flat().find(item=>item.emoji===symbol);return unicode?{name:unicode.name,url:`/assets/emoji-twitter/${unicode.unified}.png`}:null}
 function updateCurrencyPreview(){const symbol=$('#currency-symbol').value.trim()||'$',emoji=currencyEmoji(symbol,$('#currency-symbol').dataset.emojiId),pickerButton=$('#open-emoji-picker'),display=$('#currency-symbol-display');pickerButton.innerHTML='<span aria-hidden="true">▾</span>';if(display)display.innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:`<span>${escapeHtml(symbol)}</span>`;$('#currency-preview').innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:"><span>1,000</span>`:`<strong>${escapeHtml(symbol)}</strong><span>1,000</span>`;updateEconomyCustomizationPreview()}
 function updateEconomyCustomizationPreview(){const output=$('#economy-customization-preview');if(!output)return;const value=(key,fallback)=>document.querySelector(`[data-economy-key="${key}"]`)?.value.trim()||fallback,symbol=$('#currency-symbol').value.trim()||'$',emoji=currencyEmoji(symbol,$('#currency-symbol').dataset.emojiId),currency=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:escapeHtml(symbol);output.innerHTML=`A member carries <strong>${currency} 1,000</strong>, shown as <strong>${escapeHtml(value('cashName','Cash'))}</strong>, and can store it in <strong>${escapeHtml(value('bankName','Bank'))}</strong>. Their combined balance is called <strong>${escapeHtml(value('wealthName','Total'))}</strong>. The shop is named <strong>${escapeHtml(value('shopName','Server shop'))}</strong>, the inventory is named <strong>${escapeHtml(value('inventoryName','Your inventory'))}</strong>, and the leaderboard is named <strong>${escapeHtml(value('leaderboardName','Richest members'))}</strong>.`}
 function currencyMarkup(){const symbol=state.data.economy?.currencySymbol||'$',emoji=currencyEmoji(symbol);return emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:escapeHtml(symbol)}
-function priceMarkup(price,index=0){const system=(state.data.economySystems||[]).find(entry=>entry.id===Number(price.systemId)),symbol=price.currencySymbol||system?.currency_symbol||'$',emoji=currencyEmoji(symbol),value=`${emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:escapeHtml(symbol)} ${Number(price.amount||0).toLocaleString()}`;return index?`<span class="joined-price"><small>${String(price.operator||'or').toUpperCase()}</small> ${value}</span>`:value}
-function renderShopItems(){updateShopItemLimit();const allItems=state.data.shopItems||[],query=$('#shop-item-search').value.trim().toLowerCase(),category=$('#shop-category-filter').value,categories=[...new Set(allItems.map(item=>item.category).filter(Boolean))].sort();const currentCategory=$('#shop-category-filter').value;$('#shop-category-filter').innerHTML='<option value="">All categories</option>'+categories.map(name=>`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');$('#shop-category-filter').value=categories.includes(currentCategory)?currentCategory:'';const items=allItems.filter(item=>(!query||item.name.toLowerCase().includes(query)||String(item.description||'').toLowerCase().includes(query))&&(!category||item.category===category));$('#no-shop-items').classList.toggle('hidden',items.length>0);$('#shop-items').innerHTML=items.map(item=>{const emoji=state.data.emojis.find(e=>e.id===item.emoji_id),prices=item.prices?.length?item.prices:[{amount:item.price,currencySymbol:state.data.economy?.currencySymbol}];return `<article class="shop-item-tile" data-id="${item.id}"><div class="shop-tile-icon">${emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:'?'}</div><h3 title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</h3><div class="shop-tile-price">${prices.map(priceMarkup).join(' <small>OR</small> ')}</div><button class="remove-shop-item" type="button" title="Delete item">×</button></article>`}).join('')}
-function updateShopItemLimit(){const limit=state.data?.premium?.shopItemLimit||(state.data?.premium?.active?100:20),button=$('#add-shop-item');button.disabled=(state.data?.shopItems||[]).length>=limit;button.title=`Up to ${limit} shop items, including unlisted items`}
+function renderShopItems(){
+  const allItems=state.data?.shopItems??[];
+  const limit=state.data?.premium?.shopItemLimit||(state.data?.premium?.active?100:20);
+  for(const section of document.querySelectorAll('[data-shop-item-section]')){
+    const listed=section.dataset.shopItemSection==='listed';
+    const items=allItems.filter(item=>Boolean(item.listed)===listed);
+    const create=section.querySelector('[data-create-shop-item]');
+    create.disabled=allItems.length>=limit;
+    create.title=`Up to ${limit} shop items, including unlisted items`;
+    const query=section.querySelector('input[type="search"]').value.trim().toLowerCase();
+    const filter=section.querySelector('select');
+    const selectedCategory=filter.value;
+    const categories=[...new Set(items.map(item=>item.category).filter(Boolean))].sort();
+    filter.innerHTML='<option value="">All categories</option>'+categories.map(category=>`<option value="${escapeHtml(category)}">${escapeHtml(category)}</option>`).join('');
+    filter.value=categories.includes(selectedCategory)?selectedCategory:'';
+    const matches=items.filter(item=>
+      (!query||item.name.toLowerCase().includes(query)||String(item.description||'').toLowerCase().includes(query))
+      &&(!filter.value||item.category===filter.value));
+    section.querySelector('.empty').classList.toggle('hidden',matches.length>0);
+    section.querySelector('.shop-items').innerHTML=matches.map(item=>shopItemCardMarkup(item,listed)).join('');
+  }
+}
 function shopBuilderLimit(){return state.data?.premium?.shopBuilderLimit ?? 2}
 function updateShopBuilderLimits(){updateShopRequirementSummaries();updateShopActionSummaries();const limit=shopBuilderLimit();for(const [kind,label] of [['requirement','requirements'],['action','actions']]){const button=$('#add-shop-'+kind);button.disabled=$('#shop-'+label).children.length>=limit;button.title=`Up to ${limit} ${label} per item`}}
 function addShopBuilderRow(kind){const container=$('#shop-'+(kind==='requirement'?'requirements':'actions'));if(container.children.length>=shopBuilderLimit())return;container.insertAdjacentHTML('beforeend',kind==='requirement'?shopRequirementRow():shopActionRow());updateShopBuilderLimits()}
 function shopRequirementOptions(type){return `<option value="">Select ${type==='item'?'an item':'a role'}</option>`+(type==='item'?state.data.shopItems:state.data.roles).map(r=>`<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('')}
-function updateShopRequirementSummaries(){document.querySelectorAll('#shop-requirements .requirement-row').forEach(row=>{const type=row.querySelector('.shop-requirement-type').value,selection=row.querySelector('.shop-requirement-role'),event=row.querySelector('.shop-requirement-event').value;const action=event==='both'?'buy and use':event==='use'?'use':'buy';row.querySelector('.shop-requirement-summary').textContent=selection.value?(type==='role'?`Members need the ${selection.selectedOptions[0].textContent} role to ${action} this item.`:`Members must own ${selection.selectedOptions[0].textContent} in their inventory to ${action} this item.`):`Choose a ${type} members must ${type==='role'?'have':'own'} to ${action} this item.`})}
-function shopRequirementRow(){return `<div class="shop-builder-row requirement-row"><label><span>Member must have</span><select class="shop-requirement-type"><option value="role">Role</option><option value="item">Item</option></select></label><label><span>Role or item</span><select class="shop-requirement-role"><option value="">Select a role</option>${state.data.roles.map(r=>`<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('')}</select></label><label><span>Required to</span><select class="shop-requirement-event"><option value="buy">Buy this item</option><option value="use">Use this item</option><option value="both">Buy and use this item</option></select></label><button aria-label="Remove requirement" class="remove" type="button">×</button><small class="shop-requirement-summary" aria-live="polite"></small></div>`}
+function syncShopRequirementRow(row,requirement){
+  const type=row.querySelector('.shop-requirement-type').value;
+  const choice=row.querySelector('.shop-requirement-role');
+  const level=row.querySelector('.shop-requirement-level');
+  const event=row.querySelector('.shop-requirement-event');
+  const needsLevel=type==='level';
+  row.querySelector('.shop-requirement-value-label').textContent=type==='item'?'Item':'Role';
+  choice.closest('label').classList.toggle('hidden',needsLevel);
+  level.closest('label').classList.toggle('hidden',!needsLevel);
+  event.disabled=needsLevel;
+  if(needsLevel){
+    level.value=requirement?.level??'';
+    event.value='buy';
+  }else{
+    choice.innerHTML=shopRequirementOptions(type);
+    choice.value=requirement?.itemId||requirement?.roleId||requirement?.value||'';
+    if(requirement)event.value=requirement.event||'buy';
+  }
+}
+function updateShopRequirementSummaries(){
+  for(const row of document.querySelectorAll('#shop-requirements .requirement-row')){
+    const type=row.querySelector('.shop-requirement-type').value;
+    const summary=row.querySelector('.shop-requirement-summary');
+    if(type==='level'){
+      const minimum=row.querySelector('.shop-requirement-level').valueAsNumber;
+      summary.textContent=Number.isSafeInteger(minimum)&&minimum>0
+        ?`Members need Level ${minimum} or higher on this server to buy this item.`
+        :'Enter the minimum level members need to buy this item.';
+      continue;
+    }
+    const choice=row.querySelector('.shop-requirement-role');
+    const selected=choice.selectedOptions[0]?.textContent;
+    const event=row.querySelector('.shop-requirement-event').value;
+    const action=event==='both'?'buy and use':event==='use'?'use':'buy';
+    if(!choice.value)summary.textContent=`Choose a ${type} members must ${type==='role'?'have':'own'} to ${action} this item.`;
+    else if(type==='role')summary.textContent=`Members need the ${selected} role to ${action} this item.`;
+    else summary.textContent=`Members must own ${selected} in their inventory to ${action} this item.`;
+  }
+}
+function shopRequirementRow(){
+  return `<div class="shop-builder-row requirement-row">
+    <label><span>Requirement type</span><select class="shop-requirement-type"><option value="role">Role</option><option value="item">Item</option><option value="level">Level</option></select></label>
+    <label><span class="shop-requirement-value-label">Role</span><select class="shop-requirement-role">${shopRequirementOptions('role')}</select></label>
+    <label class="hidden"><span>Minimum level</span><input class="shop-requirement-level" type="number" min="1" step="1" placeholder="Minimum level"></label>
+    <label><span>Required to</span><select class="shop-requirement-event"><option value="buy">Buy this item</option><option value="use">Use this item</option><option value="both">Buy and use this item</option></select></label>
+    <button aria-label="Remove requirement" class="remove" type="button">×</button>
+    <small class="shop-requirement-summary" aria-live="polite"></small>
+  </div>`;
+}
 function updateShopActionSummaries(){document.querySelectorAll('#shop-actions .action-row').forEach(row=>{const type=row.querySelector('.shop-action-type').value,event=row.querySelector('.shop-action-event').value,current=row.querySelector('.shop-action-value');let input=current;if((type==='role')!==(current.tagName==='SELECT')){input=document.createElement(type==='role'?'select':'input');input.className='shop-action-value';if(type==='role'){input.innerHTML=shopRequirementOptions('role');input.value=state.data.roles.some(role=>role.id===current.value)?current.value:''}else{input.maxLength=2000;input.placeholder='Enter the message to send'}current.replaceWith(input)}const value=input.value.trim();const when=event==='both'?'buy or use':event==='use'?'use':'buy';input.placeholder=type==='role'?'Enter a role ID':'Enter the message to send';row.querySelector('.shop-action-value-label').textContent=type==='role'?'Role':'Message';const role=state.data.roles.find(role=>role.id===value);row.querySelector('.shop-action-summary').textContent=type==='role'?(value?`Members receive the ${role?.name||value} role when they ${when} this item.`:'Choose the role to give members when they '+when+' this item.'):(value?`The bot sends this message in the channel when members ${when} this item.`:`Enter a message to send when members ${when} this item.`)})}
 function shopActionRow(){return `<div class="shop-builder-row action-row"><label><span>The bot will</span><select class="shop-action-type"><option value="message">Send message</option><option value="role">Give role</option></select></label><label><span>When members</span><select class="shop-action-event"><option value="buy">Buy this item</option><option value="use">Use this item</option><option value="both">Buy or use this item</option></select></label><label><span class="shop-action-value-label">Message</span><input class="shop-action-value" maxlength="2000" placeholder="Enter the message to send"></label><button aria-label="Remove action" class="remove" type="button">×</button><small class="shop-action-summary" aria-live="polite"></small></div>`}
 const nameplatePaletteColors={crimson:'#900007',berry:'#893a99',sky:'#0080b7',teal:'#086460',forest:'#2d5401',bubble_gum:'#dc3e97',violet:'#730bc8',cobalt:'#0131c2',clover:'#047b20',lemon:'#f6cd12',white:'#ffffff'};
@@ -157,8 +381,8 @@ async function loadEconomyLeaderboard(page=1){if(!state.guildId)return;const sea
 async function selectSystem(id){ state.systemId=Number(id); const s=state.data.systems.find(x=>x.id===state.systemId); $('#system-select').value=String(s.id); $('#system-name').value=s.name; $('#modal-system-enabled').checked=!!s.enabled; $('#content-type').value=s.content_type; $('#specific-words').value=s.specific_words||''; $('#min-xp').value=s.min_xp_values||s.min_xp; $('#max-xp').value=s.max_xp_values||s.max_xp; $('#cooldown').value=s.cooldown_seconds; $('#message').value=s.announce_message; $('#announce-destination').value=s.announce_destination||'current'; $('#channel').value=s.announce_channel_id||''; updateDestinationFields(); const allowed=new Set(s.channelRules.filter(r=>r.mode==='allow').map(r=>r.channel_id)),denied=new Set(s.channelRules.filter(r=>r.mode==='deny').map(r=>r.channel_id)),allowedRoles=new Set(s.roleRules.filter(r=>r.mode==='allow').map(r=>r.role_id)),deniedRoles=new Set(s.roleRules.filter(r=>r.mode==='deny').map(r=>r.role_id)); [...$('#allowed-channels').options].forEach(o=>o.selected=allowed.has(o.value)); [...$('#denied-channels').options].forEach(o=>o.selected=denied.has(o.value)); [...$('#allowed-roles').options].forEach(o=>o.selected=allowedRoles.has(o.value)); [...$('#denied-roles').options].forEach(o=>o.selected=deniedRoles.has(o.value)); $('#channel-rule-mode').value=denied.size?'deny':allowed.size?'allow':'deny'; $('#role-rule-mode').value=deniedRoles.size?'deny':allowedRoles.size?'allow':'deny'; renderRulePicker('channel'); renderRulePicker('role'); renderRewards(s.rewards); $('#reward-count').textContent=s.rewards.length; $('#status').textContent=s.enabled?'Active':'Paused'; $('#leaderboard-search').value=''; await loadLeaderboard(1); }
 function roleTint(role){return /^#[0-9a-f]{6}$/i.test(role?.color||'')&&role.color!=='#000000'?role.color:'var(--discord-muted)'}
 function syncRewardRoleTint(select){const role=state.data.roles.find(item=>item.id===select.value);select.style.color=roleTint(role)}
-function renderRewards(items){$('#reward-list').innerHTML=items.map(r=>rewardRow(r.level,r.role_id)).join('');document.querySelectorAll('.reward-role').forEach(syncRewardRoleTint);$('#no-rewards').classList.toggle('hidden',items.length>0)}
-function rewardRow(level=10,roleId=''){const options=state.data.roles.map(r=>`<option value="${r.id}" data-role-color="${roleTint(r)}" ${r.id===roleId?'selected':''}>@ ${escapeHtml(r.name)}</option>`).join('');return `<div class="reward-row"><input class="reward-level" type="number" min="1" value="${level}" aria-label="Level"><span class="arrow">→</span><select class="reward-role" aria-label="Discord role"><option value="">Select a role</option>${options}</select><button class="remove" title="Remove">×</button></div>`}
+function renderRewards(items){$('#reward-list').innerHTML=items.map(r=>rewardRow(r.level,r.role_id,!!r.replace_previous)).join('');document.querySelectorAll('.reward-role').forEach(syncRewardRoleTint);$('#no-rewards').classList.toggle('hidden',items.length>0)}
+function rewardRow(level=10,roleId='',replacePrevious=false){const options=state.data.roles.map(r=>`<option value="${r.id}" data-role-color="${roleTint(r)}" ${r.id===roleId?'selected':''}>@ ${escapeHtml(r.name)}</option>`).join('');return `<div class="reward-row"><input class="reward-level" type="number" min="1" value="${level}" aria-label="Level"><span class="arrow">→</span><select class="reward-role" aria-label="Discord role"><option value="">Select a role</option>${options}</select><select class="reward-behavior" aria-label="Previous rewards"><option value="keep">Keep previous</option><option value="replace" ${replacePrevious ? 'selected' : ''}>Replace previous</option></select><button class="remove" title="Remove">×</button></div>`}
 function showTab(name){document.querySelectorAll('.panel').forEach(p=>p.classList.add('hidden'));document.querySelectorAll('#level-tabs .level-tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));$('#'+name).classList.remove('hidden');$('#title').textContent=name==='overview'?'Levels overview':name==='leveling'?'Leveling settings':'Role rewards';$('#crumb').textContent='DASHBOARD / LEVELS / '+name.toUpperCase()}
 function showSection(section, toolsPage = $('#tools-tabs .active')?.dataset.toolsPage || 'embeds'){
   if(section!=='moderation')flushModerationSave();
@@ -328,6 +552,9 @@ function editCreatorAlert(alert) {
   fields.message.value = alert?.message || creatorPostText;
   fields.name.value = alert?.name || '';
   creatorAlertAvatar.setValue(alert?.avatar);
+  setCreatorAvatarControls($('#creator-alert-avatar-url').closest('.creator-alert-avatar-field'), creatorAlertView?.customWebhookAvatars);
+  const avatarHelp = $('#creator-alert-avatar-url').closest('.creator-alert-avatar-field').querySelector('.creator-alert-avatar-help');
+  avatarHelp.textContent = creatorAlertView?.customWebhookAvatars ? 'Leave blank to use the platform default.' : 'Custom webhook avatars require Premium.';
   $('#creator-alert-editor-heading').textContent = alert ? 'Edit account' : 'Add an account';
   creatorAlertSave.textContent = alert ? 'Done' : 'Add account';
   savedCreatorAlertBody = alert ? JSON.stringify(getCreatorAlertBody()) : undefined;
@@ -459,6 +686,8 @@ function renderCreatorPlatformDefaults(view) {
       timer = setTimeout(() => void flush(), 650);
     }
     const control = bindCreatorAvatar(field, label + ' default avatar', scheduleSave);
+    setCreatorAvatarControls(field, view.customWebhookAvatars);
+    field.querySelector('.creator-avatar-premium-help').classList.toggle('hidden', Boolean(view.customWebhookAvatars));
     control.url.id = 'creator-platform-avatar-' + platform;
     control.url.setAttribute('aria-label', label + ' webhook avatar URL');
     control.setValue(savedAvatar);
@@ -546,6 +775,23 @@ async function flushCreatorAlertSettings(reportValidity = false) {
   return results.every(Boolean);
 }
 
+function setCreatorAvatarControls(field, enabled) {
+  field.querySelector('.creator-alert-avatar-controls').querySelectorAll('input[type="url"], input[type="file"], button').forEach(control => {
+    control.disabled = !enabled;
+  });
+}
+
+function updateCreatorAvatarAvailability(view) {
+  const enabled = Boolean(view.customWebhookAvatars);
+  setCreatorAvatarControls($('#creator-alert-avatar-url').closest('.creator-alert-avatar-field'), enabled);
+  $('#creator-alert-avatar-url').closest('.creator-alert-avatar-field').querySelector('.creator-alert-avatar-help').textContent = enabled
+    ? 'Leave blank to use the platform default.' : 'Custom webhook avatars require Premium.';
+  creatorPlatformAvatarFields.querySelectorAll('.creator-alert-avatar-field').forEach(field => {
+    setCreatorAvatarControls(field, enabled);
+    field.querySelector('.creator-avatar-premium-help').classList.toggle('hidden', enabled);
+  });
+}
+
 function selectCreatorAlert(view, id) {
   const alert = view.alerts.find(alert => alert.id === id);
   creatorAlertSaved.value = alert ? String(alert.id) : '';
@@ -574,6 +820,8 @@ async function loadCreatorAlerts() {
     $('#creator-alert-preview').classList.toggle('hidden', !view.preview);
     renderCreatorAlerts(view);
     renderCreatorPlatformDefaults(view);
+    updateCreatorAvatarAvailability(view);
+    selectCreatorAlert(view);
     setCreatorAlertBusy(false);
     updateCreatorAlertSavedHelp(view);
     creatorAlertStatus.textContent = '';
@@ -1582,38 +1830,251 @@ async function flushEconomySave(){if(!economySaveTimer)return;clearTimeout(econo
 $('#save-economy').onclick=()=>{clearTimeout(economySaveTimer);economySaveTimer=null;saveEconomy()};
 $('#economy').addEventListener('input',event=>{if(event.target.matches('[data-economy-key], #starting-balance, #max-cash-balance, #max-bank-balance'))scheduleEconomySave()});
 $('#economy').addEventListener('change',event=>{if(event.target.matches('[data-economy-key], #starting-balance, #max-cash-balance, #max-bank-balance, #money-audit-channel, #economy-channel-rule-mode, #economy-role-rule-mode'))scheduleEconomySave()});
-function closeShopItemModal(){$('#shop-item-modal').classList.add('hidden');editingShopItemId=null}
-function syncShopPriceRows(){const systems=state.data.economySystems||[],seen=new Set();[...document.querySelectorAll('.shop-price-row')].forEach(row=>{const id=String(row.querySelector('.shop-price-system').value);if(seen.has(id))row.remove();else seen.add(id)});const rows=[...document.querySelectorAll('.shop-price-row')],chosen=new Set(rows.map(row=>String(row.querySelector('.shop-price-system').value)));rows.forEach((row,index)=>{const select=row.querySelector('.shop-price-system'),current=String(select.value),system=systems.find(entry=>String(entry.id)===current),missing=!system;select.innerHTML=(missing?`<option value="${escapeHtml(current)}" disabled>Missing system — replace or remove</option>`:'')+systems.filter(entry=>String(entry.id)===current||!chosen.has(String(entry.id))).map(entry=>`<option value="${entry.id}">${escapeHtml(entry.name)}</option>`).join('');select.value=current;const emoji=system&&currencyEmoji(system.currency_symbol),icon=row.querySelector('.shop-price-currency-icon');icon.innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:`<span>!</span>`;row.classList.toggle('missing-system',missing);row.classList.toggle('first-price',index===0);row.classList.toggle('only-price',rows.length===1);row.querySelector('.shop-price-operator').classList.toggle('hidden',index===0);row.querySelector('.remove-shop-price').classList.toggle('hidden',rows.length===1)});const add=$('#add-shop-price'),activeChosen=[...chosen].filter(id=>systems.some(system=>String(system.id)===id));if(add){add.disabled=activeChosen.length>=systems.length;add.title=add.disabled?'Every economy system is already used':''}}
-function addShopPriceRow(systemId='',amount='',operator='or'){const systems=state.data.economySystems||[],requested=String(systemId||''),missing=!!requested&&!systems.some(system=>String(system.id)===requested),used=new Set([...document.querySelectorAll('.shop-price-system')].map(select=>String(select.value))),available=systems.filter(system=>!used.has(String(system.id)));if(!available.length&&!missing){syncShopPriceRows();return}const selected=missing?{id:requested}:systems.find(system=>String(system.id)===requested&&!used.has(String(system.id)))||available[0],row=document.createElement('div'),displayAmount=Number(amount)>0?Number(amount):'';row.className='shop-price-row';row.innerHTML=`<button type="button" class="shop-price-drag" aria-label="Drag to reorder" title="Drag to reorder"><span></span></button><select class="shop-price-operator" aria-label="Combine this price"><option value="or">OR</option><option value="and">AND</option></select><div class="shop-price-currency"><span class="shop-price-currency-icon"></span><select class="shop-price-system"></select></div><input class="shop-price-amount" type="number" min="0" placeholder="PRICE" value="${displayAmount}"><button type="button" class="remove-shop-price" aria-label="Remove price">×</button>`;const select=row.querySelector('.shop-price-system');select.innerHTML=(missing?`<option value="${escapeHtml(requested)}" disabled>Missing system — replace or remove</option>`:'')+available.map(system=>`<option value="${system.id}">${escapeHtml(system.name)}</option>`).join('');select.value=String(selected.id);row.querySelector('.shop-price-operator').value=operator==='and'?'and':'or';select.onchange=syncShopPriceRows;row.querySelector('.remove-shop-price').onclick=()=>{if(document.querySelectorAll('.shop-price-row').length>1){row.remove();syncShopPriceRows()}};$('#shop-item-prices').append(row);syncShopPriceRows()}
-function ensureShopPriceEditor(){const legacy=$('#shop-item-price');if($('#shop-item-prices'))return;const field=document.createElement('div');field.className='shop-prices-field';field.innerHTML='<b>PRICES</b><small>Use OR for alternative prices, or AND when all connected currencies are required.</small><div id="shop-item-prices"></div><button id="add-shop-price" class="outline" type="button">+ Add price option</button>';legacy.closest('label').replaceWith(field);$('#add-shop-price').onclick=()=>addShopPriceRow()}
-function openShopItemModal(item=null){if(!item&&$('#add-shop-item').disabled)return;ensureShopPriceEditor();editingShopItemId=item?.id||null;$('#shop-item-modal-title').textContent=item?'Edit item':'Create item';$('#create-shop-item').textContent=item?'Save changes':'Create item';$('#shop-item-name').value=item?.name||'';$('#shop-item-prices').innerHTML='';const prices=item?.prices?.length?item.prices:null;(prices||[{}]).forEach((price,index)=>addShopPriceRow(price.systemId,price.amount??0,index?price.operator:'or'));$('#shop-item-category').value=item?.category||'';$('#shop-item-description').value=item?.description||'';$('#shop-item-emoji').innerHTML='<option value="">No icon</option>'+state.data.emojis.map(e=>`<option value="${e.id}">${escapeHtml(e.name)}</option>`).join('');$('#shop-item-emoji').value=item?.emoji_id||'';const emoji=state.data.emojis.find(entry=>entry.id===item?.emoji_id);$('#shop-item-icon-preview').innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:'?';$('#shop-item-unlimited').checked=item?!!item.unlimited_stock:true;$('#shop-item-listed').checked=item?!!item.listed:true;$('#shop-item-inventory').checked=item?!!item.inventory_item:true;$('#shop-item-usable').checked=item?!!item.usable:true;$('#shop-item-sellable').checked=item?!!item.sellable:true;$('#shop-item-stock').value=String(item?.stock??0);$('#shop-stock-field').classList.toggle('hidden',$('#shop-item-unlimited').checked);$('#shop-item-expiry').value=item?.expires_at?String(item.expires_at).slice(0,16):'';$('#shop-requirements').innerHTML='';$('#shop-actions').innerHTML='';let requirements=[],actions=[];try{requirements=JSON.parse(item?.requirements_json||'[]')}catch{}try{actions=JSON.parse(item?.actions_json||'[]')}catch{}requirements.forEach(requirement=>{$('#shop-requirements').insertAdjacentHTML('beforeend',shopRequirementRow());const row=$('#shop-requirements').lastElementChild;row.querySelector('.shop-requirement-type').value=requirement.type||'role';row.querySelector('.shop-requirement-role').innerHTML=shopRequirementOptions(requirement.type||'role');row.querySelector('.shop-requirement-role').value=requirement.itemId||requirement.roleId||requirement.value||'';row.querySelector('.shop-requirement-event').value=requirement.event||'buy'});actions.forEach(action=>{$('#shop-actions').insertAdjacentHTML('beforeend',shopActionRow());const row=$('#shop-actions').lastElementChild;row.querySelector('.shop-action-type').value=action.type||'message';row.querySelector('.shop-action-event').value=action.event||'buy';row.querySelector('.shop-action-value').value=action.value||''});updateShopBuilderLimits();$('#shop-item-modal').classList.remove('hidden');$('#shop-item-name').focus()}
+
+function shopPriceSystemOption(system){
+  const name=system.enabled?system.name:`${system.name} (disabled)`;
+  return `<option value="${system.id}">${escapeHtml(name)}</option>`;
+}
+function syncShopPriceRows(){const systems=state.data.economySystems||[],seen=new Set();[...document.querySelectorAll('.shop-price-row')].forEach(row=>{const id=String(row.querySelector('.shop-price-system').value);if(seen.has(id))row.remove();else seen.add(id)});const rows=[...document.querySelectorAll('.shop-price-row')],chosen=new Set(rows.map(row=>String(row.querySelector('.shop-price-system').value)));rows.forEach((row,index)=>{const select=row.querySelector('.shop-price-system'),current=String(select.value),system=systems.find(entry=>String(entry.id)===current),missing=!system;select.innerHTML=(missing?`<option value="${escapeHtml(current)}" disabled>Missing system — replace or remove</option>`:'')+systems.filter(entry=>String(entry.id)===current||!chosen.has(String(entry.id))).map(shopPriceSystemOption).join('');select.value=current;const emoji=system&&currencyEmoji(system.currency_symbol),icon=row.querySelector('.shop-price-currency-icon');icon.innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:`<span>!</span>`;row.classList.toggle('missing-system',missing);row.classList.toggle('first-price',index===0);row.classList.toggle('only-price',rows.length===1);row.querySelector('.shop-price-operator').classList.toggle('hidden',index===0);row.querySelector('.remove-shop-price').classList.toggle('hidden',rows.length===1)});const add=$('#add-shop-price'),activeChosen=[...chosen].filter(id=>systems.some(system=>String(system.id)===id));if(add){add.disabled=activeChosen.length>=systems.length;add.title=add.disabled?'Every economy system is already used':''}}
+function addShopPriceRow(systemId='',amount='',operator='or'){const systems=state.data.economySystems||[],requested=String(systemId||''),missing=!!requested&&!systems.some(system=>String(system.id)===requested),used=new Set([...document.querySelectorAll('.shop-price-system')].map(select=>String(select.value))),available=systems.filter(system=>!used.has(String(system.id)));if(!available.length&&!missing){syncShopPriceRows();return}const selected=missing?{id:requested}:systems.find(system=>String(system.id)===requested&&!used.has(String(system.id)))||available.find(system=>system.enabled)||available[0],row=document.createElement('div'),displayAmount=Number(amount)>0?Number(amount):'';row.className='shop-price-row';row.innerHTML=`<button type="button" class="shop-price-drag" aria-label="Drag to reorder" title="Drag to reorder"><span></span></button><select class="shop-price-operator" aria-label="Combine this price"><option value="or">OR</option><option value="and">AND</option></select><div class="shop-price-currency"><span class="shop-price-currency-icon"></span><select class="shop-price-system" aria-label="Price currency"></select></div><input class="shop-price-amount" aria-label="Price amount" type="number" min="0" placeholder="PRICE" value="${displayAmount}"><button type="button" class="remove-shop-price" aria-label="Remove price">×</button>`;const select=row.querySelector('.shop-price-system');select.innerHTML=(missing?`<option value="${escapeHtml(requested)}" disabled>Missing system — replace or remove</option>`:'')+available.map(shopPriceSystemOption).join('');select.value=String(selected.id);row.querySelector('.shop-price-operator').value=operator==='and'?'and':'or';select.onchange=syncShopPriceRows;row.querySelector('.remove-shop-price').onclick=()=>{if(document.querySelectorAll('.shop-price-row').length>1){row.remove();syncShopPriceRows()}};$('#shop-item-prices').append(row);syncShopPriceRows()}
+$('#add-shop-price').onclick=()=>addShopPriceRow();
+function openShopItemModal(item,listed){$('#shop-item-modal-title').textContent=item?'Edit item':'Create item';$('#create-shop-item').textContent=item?'Done':'Create item';$('#cancel-shop-item').classList.toggle('hidden',!!item);$('#shop-item-type').value=item?.is_badge?'badge':'item';$('#shop-item-type').disabled=!!item;syncShopItemType();$('#shop-item-name').value=item?.name||'';$('#shop-item-prices').innerHTML='';const prices=item?.prices?.length?item.prices:null;(prices||[{}]).forEach((price,index)=>addShopPriceRow(price.systemId,price.amount??0,index?price.operator:'or'));$('#shop-item-category').value=item?.category||'';$('#shop-item-description').value=item?.description||'';$('#shop-item-emoji').innerHTML='<option value="">No icon</option>'+state.data.emojis.map(e=>`<option value="${e.id}">${escapeHtml(e.name)}</option>`).join('');$('#shop-item-emoji').value=item?.emoji_id||'';$('#shop-item-unlimited').checked=item?!!item.unlimited_stock:true;$('#shop-item-listed').checked=item?!!item.listed:listed;$('#shop-item-inventory').checked=item?!!item.inventory_item:true;$('#shop-item-usable').checked=item?!!item.usable:true;$('#shop-item-sellable').checked=item?!!item.sellable:true;$('#shop-item-stock').value=String(item?.stock??0);$('#shop-stock-field').classList.toggle('hidden',$('#shop-item-unlimited').checked);$('#shop-item-expiry').value=item?.expires_at?String(item.expires_at).slice(0,16):'';$('#shop-requirements').innerHTML='';$('#shop-actions').innerHTML='';let requirements=[],actions=[];try{requirements=JSON.parse(item?.requirements_json||'[]')}catch{}try{actions=JSON.parse(item?.actions_json||'[]')}catch{}requirements.forEach(requirement=>{$('#shop-requirements').insertAdjacentHTML('beforeend',shopRequirementRow());const row=$('#shop-requirements').lastElementChild;row.querySelector('.shop-requirement-type').value=requirement.type||'role';syncShopRequirementRow(row,requirement)});actions.forEach(action=>{$('#shop-actions').insertAdjacentHTML('beforeend',shopActionRow());const row=$('#shop-actions').lastElementChild;row.querySelector('.shop-action-type').value=action.type||'message';row.querySelector('.shop-action-event').value=action.event||'buy';row.querySelector('.shop-action-value').value=action.value||''});updateShopBuilderLimits();$('#shop-item-modal').classList.remove('hidden');$('#shop-item-name').focus()}
 const shopEmojiSelect=$('#shop-item-emoji'),shopEmojiControl=document.createElement('div');
 shopEmojiControl.className='shop-emoji-control';
 shopEmojiSelect.before(shopEmojiControl);shopEmojiControl.append(shopEmojiSelect);
-shopEmojiControl.insertAdjacentHTML('beforeend','<button id="open-shop-emoji-picker" type="button" aria-expanded="false"><span id="shop-emoji-selection">No icon</span><span aria-hidden="true">▾</span></button><div id="shop-emoji-picker" class="emoji-picker hidden"><input id="shop-emoji-search" type="search" placeholder="Search emojis…" autocomplete="off"><button class="shop-emoji-none" type="button" data-id="">No icon</button><div id="shop-emoji-grid" class="emoji-grid"></div><div id="shop-emoji-empty" class="emoji-empty hidden">No matching emojis</div></div>');
+shopEmojiControl.insertAdjacentHTML('beforeend','<button id="open-shop-emoji-picker" type="button" aria-labelledby="shop-item-emoji-label shop-emoji-selection" aria-expanded="false"><span id="shop-emoji-selection">No icon</span><span aria-hidden="true">▾</span></button><div id="shop-emoji-picker" class="emoji-picker hidden"><input id="shop-emoji-search" type="search" placeholder="Search emojis…" autocomplete="off"><button class="shop-emoji-none" type="button" data-id="">No icon</button><div id="shop-emoji-grid" class="emoji-grid"></div><div id="shop-emoji-empty" class="emoji-empty hidden">No matching emojis</div></div>');
 function shopItemEmoji(value){const custom=availableCurrencyEmojis().find(entry=>entry.id===value);if(custom)return custom;const unicode=Object.values(unicodeEmojiGroups).flat().find(entry=>entry.emoji===value);return unicode?{name:unicode.name,emoji:unicode.emoji,url:`/assets/emoji-twitter/${unicode.unified}.png`}:null}
 function syncShopEmojiControl(){const emoji=shopItemEmoji(shopEmojiSelect.value);$('#shop-emoji-selection').innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt="${escapeHtml(emoji.emoji||`:${emoji.name}:`)}"><span>${escapeHtml(emoji.name)}</span>`:'<span>No icon</span>'}
 function renderShopEmojiPicker(){const query=$('#shop-emoji-search').value.trim().toLowerCase(),custom=availableCurrencyEmojis().filter(emoji=>!query||emoji.name.toLowerCase().includes(query)),groups=Object.entries(unicodeEmojiGroups).map(([name,items])=>[name,query?items.filter(item=>item.name.toLowerCase().includes(query)||item.keywords.some(keyword=>keyword.includes(query))):items]).filter(([,items])=>items.length);const customHtml=custom.length?`<section class="emoji-group"><h4>SERVER & GLOBAL EMOJIS</h4><div class="emoji-group-grid">${custom.map(emoji=>`<button type="button" data-id="${emoji.id}" title=":${escapeHtml(emoji.name)}:"><img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:"></button>`).join('')}</div></section>`:'',unicodeHtml=groups.map(([name,items])=>`<section class="emoji-group"><h4>${name.toUpperCase()}</h4><div class="emoji-group-grid">${items.map(item=>`<button type="button" data-unicode="${item.emoji}" title="${escapeHtml(item.name)}"><img src="/assets/emoji-twitter/${item.unified}.png" alt="${item.emoji}"></button>`).join('')}</div></section>`).join('');$('#shop-emoji-grid').innerHTML=customHtml+unicodeHtml;$('#shop-emoji-empty').classList.toggle('hidden',custom.length+groups.length>0)}
 const openShopItemModalWithoutEmojiPicker=openShopItemModal;
-openShopItemModal=function(item=null){openShopItemModalWithoutEmojiPicker(item);if(item?.emoji_id&&![...shopEmojiSelect.options].some(option=>option.value===item.emoji_id)){const emoji=availableCurrencyEmojis().find(entry=>entry.id===item.emoji_id);shopEmojiSelect.add(new Option(emoji?.name||item.emoji_id,item.emoji_id));shopEmojiSelect.value=item.emoji_id;shopEmojiSelect.onchange?.()}$('#shop-emoji-search').value='';renderShopEmojiPicker();syncShopEmojiControl()};
+openShopItemModal=function(item=null,listed=true){openShopItemModalWithoutEmojiPicker(item,listed);if(item?.emoji_id&&![...shopEmojiSelect.options].some(option=>option.value===item.emoji_id)){const emoji=availableCurrencyEmojis().find(entry=>entry.id===item.emoji_id);shopEmojiSelect.add(new Option(emoji?.name||item.emoji_id,item.emoji_id));shopEmojiSelect.value=item.emoji_id}$('#shop-emoji-search').value='';renderShopEmojiPicker();syncShopEmojiControl();shopItemEditor={id:item?.id,guildId:state.guildId,data:state.data,saved:JSON.stringify(shopItemPayload()),timer:null,pending:null,closing:false,failedBody:null,errorToast:null,dismissRequested:false}};
 $('#open-shop-emoji-picker').onclick=event=>{event.stopPropagation();const picker=$('#shop-emoji-picker'),opening=picker.classList.contains('hidden');picker.classList.toggle('hidden',!opening);event.currentTarget.setAttribute('aria-expanded',String(opening));if(opening)$('#shop-emoji-search').focus()};
 $('#shop-emoji-search').oninput=renderShopEmojiPicker;
-$('#shop-emoji-picker').onclick=event=>{event.stopPropagation();const button=event.target.closest('[data-id],[data-unicode]');if(!button)return;const value=button.dataset.unicode||button.dataset.id,emoji=shopItemEmoji(value);if(value&&![...shopEmojiSelect.options].some(option=>option.value===value))shopEmojiSelect.add(new Option(emoji?.name||value,value));shopEmojiSelect.value=value;shopEmojiSelect.onchange?.();syncShopEmojiControl();$('#shop-emoji-picker').classList.add('hidden');$('#open-shop-emoji-picker').setAttribute('aria-expanded','false')};
+$('#shop-emoji-picker').onclick=event=>{event.stopPropagation();const button=event.target.closest('[data-id],[data-unicode]');if(!button)return;const value=button.dataset.unicode||button.dataset.id,emoji=shopItemEmoji(value);if(value&&![...shopEmojiSelect.options].some(option=>option.value===value))shopEmojiSelect.add(new Option(emoji?.name||value,value));shopEmojiSelect.value=value;syncShopEmojiControl();scheduleShopItemSave();$('#shop-emoji-picker').classList.add('hidden');$('#open-shop-emoji-picker').setAttribute('aria-expanded','false')};
 document.addEventListener('click',()=>{$('#shop-emoji-picker').classList.add('hidden');$('#open-shop-emoji-picker').setAttribute('aria-expanded','false')});
-$('#close-shop-item-modal').onclick=closeShopItemModal;$('#cancel-shop-item').onclick=closeShopItemModal;$('#shop-item-modal .modal-backdrop').onclick=closeShopItemModal;
+
+function syncShopItemType(){
+  const badge=$('#shop-item-type').value==='badge';
+  $('#shop-badge-help').classList.toggle('hidden',!badge);
+  $('#shop-item-inventory-options').classList.toggle('hidden',badge);
+  $('#shop-requirements-help').textContent=badge?'Validated when members buy this badge.':'Validated when members buy or use this item.';
+  $('#shop-actions-help').textContent=badge?'Triggered when members buy this badge.':'Triggered when members buy or use this item.';
+}
+
+function shopItemPayload(){
+  const form=$('#shop-item-modal .shop-item-form');
+  const requirements=[...form.querySelectorAll('.requirement-row')].map(row=>{
+    const type=row.querySelector('.shop-requirement-type').value;
+    if(type==='level')return {type,level:row.querySelector('.shop-requirement-level').valueAsNumber,event:'buy'};
+    return {
+      type,
+      [type==='item'?'itemId':'roleId']:row.querySelector('.shop-requirement-role').value,
+      event:row.querySelector('.shop-requirement-event').value
+    };
+  });
+  const actions=[...form.querySelectorAll('.action-row')].map(row=>({
+    type:row.querySelector('.shop-action-type').value,
+    event:row.querySelector('.shop-action-event').value,
+    value:row.querySelector('.shop-action-value').value
+  }));
+  const prices=[...form.querySelectorAll('.shop-price-row')].map((row,index)=>({
+    systemId:+row.querySelector('.shop-price-system').value,
+    amount:+row.querySelector('.shop-price-amount').value,
+    operator:index?row.querySelector('.shop-price-operator').value:'or'
+  }));
+  return {
+    name:$('#shop-item-name').value,price:prices[0]?.amount||0,prices,
+    category:$('#shop-item-category').value,description:$('#shop-item-description').value,
+    emojiId:shopEmojiSelect.value,isBadge:$('#shop-item-type').value==='badge',
+    unlimitedStock:$('#shop-item-unlimited').checked,stock:+$('#shop-item-stock').value,
+    listed:$('#shop-item-listed').checked,inventoryItem:$('#shop-item-inventory').checked,
+    usable:$('#shop-item-usable').checked,sellable:$('#shop-item-sellable').checked,
+    expiresAt:$('#shop-item-expiry').value,requirements,actions
+  };
+}
+
+async function saveShopItem(editor,retry=false){
+  if(editor.pending){
+    await editor.pending;
+    return saveShopItem(editor);
+  }
+  if(shopItemEditor!==editor)return false;
+  clearTimeout(editor.timer);
+  const body=JSON.stringify(shopItemPayload());
+  if(editor.id&&body===editor.saved)return true;
+  if(!retry&&body===editor.failedBody)return false;
+  editor.pending=(async()=>{
+    try{
+      const path=editor.id?`/${editor.id}`:'';
+      const item=await request(`/api/guilds/${editor.guildId}/economy/shop-items${path}`,{
+        method:editor.id?'PUT':'POST',headers:{'Content-Type':'application/json'},body
+      });
+      let previouslyListed;
+      if(editor.id){
+        const index=editor.data.shopItems.findIndex(entry=>entry.id===editor.id);
+        if(index>=0){
+          previouslyListed=Boolean(editor.data.shopItems[index].listed);
+          editor.data.shopItems[index]=item;
+        }
+      }else editor.data.shopItems.unshift(item);
+      editor.saved=body;
+      editor.failedBody=null;
+      if(state.data===editor.data){
+        if(!editor.id||previouslyListed!==Boolean(item.listed)){
+          const section=item.listed?'listed':'unlisted';
+          $(`[data-shop-item-section="${section}"]`).open=true;
+        }
+        renderShopItems();
+        renderEconomyIssues();
+        showSaveToast(editor.id?'Shop item updated':'Shop item created');
+      }
+      return true;
+    }catch(error){
+      editor.failedBody=body;
+      if(!editor.dismissRequested){
+        const action=error.action;
+        const shortcut=action?.type==='economy-system-settings'&&Number.isSafeInteger(action.systemId)
+          ?{label:'Open system settings',run:()=>openShopListingSettings(editor,action.systemId)}
+          :undefined;
+        editor.errorToast=showSaveToast(error.message,true,shortcut);
+      }
+      return false;
+    }finally{
+      editor.pending=null;
+    }
+  })();
+  return editor.pending;
+}
+
+function scheduleShopItemSave(){
+  const editor=shopItemEditor;
+  if(!editor?.id||editor.closing)return;
+  clearTimeout(editor.timer);
+  const {name,isBadge,emojiId,requirements}=shopItemPayload();
+  if(name.trim().length<3||(isBadge&&!emojiId))return;
+  if(requirements.some(requirement=>requirement.type==='level'&&(!Number.isSafeInteger(requirement.level)||requirement.level<1)))return;
+  editor.timer=setTimeout(()=>saveShopItem(editor),500);
+}
+
+function dismissShopItemModal(){
+  const editor=shopItemEditor;
+  clearTimeout(editor?.timer);
+  if(editor?.errorToast&&editor.errorToast===toastTimer){
+    clearTimeout(toastTimer);
+    $('#save-state').classList.add('hidden');
+    $('#save-state-action').onclick=null;
+  }
+  shopItemEditor=null;
+  $('#shop-item-modal').classList.add('hidden');
+}
+
+async function closeShopItemModal(dismissOnFailure=false){
+  const editor=shopItemEditor;
+  if(!editor)return;
+  if(dismissOnFailure)editor.dismissRequested=true;
+  if(editor.closing)return;
+  if(!editor.id){
+    dismissShopItemModal();
+    return;
+  }
+  editor.closing=true;
+  $('#create-shop-item').disabled=true;
+  try{
+    do {
+      if(!await saveShopItem(editor,!editor.dismissRequested)){
+        if(!editor.dismissRequested)return;
+        break;
+      }
+    }while(editor.saved!==JSON.stringify(shopItemPayload()));
+    dismissShopItemModal();
+  }finally{
+    editor.closing=false;
+    $('#create-shop-item').disabled=false;
+  }
+}
+
+const shopItemForm=$('#shop-item-modal .shop-item-form');
+$('#shop-item-type').onchange=syncShopItemType;
+shopItemForm.addEventListener('input',event=>{
+  if(event.target.id!=='shop-emoji-search')scheduleShopItemSave();
+});
+shopItemForm.addEventListener('change',scheduleShopItemSave);
+shopItemForm.addEventListener('click',event=>{
+  if(event.target.closest('#add-shop-price,#add-shop-requirement,#add-shop-action,.remove-shop-price,.shop-builder-row .remove')){
+    scheduleShopItemSave();
+  }
+});
+$('#create-shop-item').onclick=async()=>{
+  const editor=shopItemEditor;
+  if(!editor||editor.closing)return;
+  if(editor.id)return closeShopItemModal();
+  editor.closing=true;
+  $('#create-shop-item').disabled=true;
+  try{
+    if(await saveShopItem(editor,true)||editor.dismissRequested)dismissShopItemModal();
+  }finally{
+    editor.closing=false;
+    $('#create-shop-item').disabled=false;
+  }
+};
+
+$('#close-shop-item-modal').onclick=()=>closeShopItemModal(true);
+$('#cancel-shop-item').onclick=()=>closeShopItemModal(true);
+$('#shop-item-modal .modal-backdrop').onclick=()=>closeShopItemModal(true);
 $('#shop-item-unlimited').onchange=()=>$('#shop-stock-field').classList.toggle('hidden',$('#shop-item-unlimited').checked);
-$('#shop-item-emoji').onchange=()=>{const emoji=shopItemEmoji($('#shop-item-emoji').value);$('#shop-item-icon-preview').innerHTML=emoji?`<img src="${escapeHtml(emoji.url)}" alt="${escapeHtml(emoji.emoji||`:${emoji.name}:`)}">`:'?'};
 $('#add-shop-requirement').onclick=()=>addShopBuilderRow('requirement');
 $('#add-shop-action').onclick=()=>addShopBuilderRow('action');
-$('#shop-requirements').onchange=event=>{if(event.target.classList.contains('shop-requirement-type'))event.target.closest('.requirement-row').querySelector('.shop-requirement-role').innerHTML=shopRequirementOptions(event.target.value);updateShopRequirementSummaries()};
+$('#shop-requirements').onchange=event=>{
+  if(event.target.classList.contains('shop-requirement-type'))syncShopRequirementRow(event.target.closest('.requirement-row'));
+  updateShopRequirementSummaries();
+};
+$('#shop-requirements').oninput=event=>{
+  if(event.target.classList.contains('shop-requirement-level'))updateShopRequirementSummaries();
+};
 $('#shop-requirements').onclick=event=>{if(event.target.classList.contains('remove')){event.target.closest('.shop-builder-row').remove();updateShopBuilderLimits()}};
 $('#shop-actions').onchange=updateShopActionSummaries;
 $('#shop-actions').oninput=updateShopActionSummaries;
 $('#shop-actions').onclick=event=>{if(event.target.classList.contains('remove')){event.target.closest('.shop-builder-row').remove();updateShopBuilderLimits()}};
-$('#create-shop-item').onclick=async()=>{const requirements=[...document.querySelectorAll('.requirement-row')].map(row=>({type:row.querySelector('.shop-requirement-type').value,[row.querySelector('.shop-requirement-type').value==='item'?'itemId':'roleId']:row.querySelector('.shop-requirement-role').value,event:row.querySelector('.shop-requirement-event').value})),actions=[...document.querySelectorAll('.action-row')].map(row=>({type:row.querySelector('.shop-action-type').value,event:row.querySelector('.shop-action-event').value,value:row.querySelector('.shop-action-value').value})),prices=[...document.querySelectorAll('.shop-price-row')].map((row,index)=>({systemId:+row.querySelector('.shop-price-system').value,amount:+row.querySelector('.shop-price-amount').value,operator:index?row.querySelector('.shop-price-operator').value:'or'})),payload={name:$('#shop-item-name').value,price:prices[0]?.amount||0,prices,category:$('#shop-item-category').value,description:$('#shop-item-description').value,emojiId:$('#shop-item-emoji').value,unlimitedStock:$('#shop-item-unlimited').checked,stock:+$('#shop-item-stock').value,listed:$('#shop-item-listed').checked,inventoryItem:$('#shop-item-inventory').checked,usable:$('#shop-item-usable').checked,sellable:$('#shop-item-sellable').checked,expiresAt:$('#shop-item-expiry').value,requirements,actions};try{const editing=editingShopItemId!==null,item=await request(`/api/guilds/${state.guildId}/economy/shop-items${editing?`/${editingShopItemId}`:''}`,{method:editing?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(editing){const index=state.data.shopItems.findIndex(entry=>entry.id===editingShopItemId);if(index>=0)state.data.shopItems[index]=item}else state.data.shopItems.unshift(item);renderShopItems();renderEconomyIssues();closeShopItemModal();showSaveToast(editing?'Shop item updated':'Shop item created')}catch(error){showSaveToast(error.message,true)}};
-$('#shop-item-search').oninput=renderShopItems;$('#shop-category-filter').onchange=renderShopItems;
-$('#add-shop-item').onclick=()=>openShopItemModal();
-$('#shop-items').onclick=async event=>{const tile=event.target.closest('.shop-item-tile');if(!tile)return;const id=Number(tile.dataset.id),button=event.target.closest('.remove-shop-item');if(!button){openShopItemModal(state.data.shopItems.find(entry=>entry.id===id));return}event.stopPropagation();if(button.dataset.confirming!=='true'){button.dataset.confirming='true';button.textContent='!';button.title='Click again to confirm deletion';return}await request(`/api/guilds/${state.guildId}/economy/shop-items/${id}`,{method:'DELETE'});state.data.shopItems=state.data.shopItems.filter(entry=>entry.id!==id);renderShopItems();renderEconomyIssues();showSaveToast('Shop item deleted')};
+async function handleShopItemClick(event){
+  const tile=event.target.closest('.shop-item-tile');
+  if(!tile)return;
+  const {data,guildId}=state;
+  const item=data.shopItems.find(entry=>entry.id===Number(tile.dataset.id));
+  if(!item)return;
+  const morePrices=event.target.closest('.more-prices');
+  if(morePrices){
+    shopPaymentTrigger=morePrices;
+    openShopPaymentOptions(item);
+    return;
+  }
+  const remove=event.target.closest('.remove-shop-item');
+  if(!remove){
+    openShopItemModal(item);
+    return;
+  }
+  event.stopPropagation();
+  if(remove.dataset.confirming!=='true'){
+    remove.dataset.confirming='true';
+    remove.textContent='!';
+    remove.title='Click again to confirm deletion';
+    return;
+  }
+  try{
+    await request(`/api/guilds/${guildId}/economy/shop-items/${item.id}`,{method:'DELETE'});
+    data.shopItems=data.shopItems.filter(entry=>entry.id!==item.id);
+    if(data===state.data){
+      renderShopItems();
+      renderEconomyIssues();
+      showSaveToast('Shop item deleted');
+    }
+  }catch(error){showSaveToast(error.message,true)}
+}
+for(const section of document.querySelectorAll('[data-shop-item-section]')){
+  section.querySelector('input[type="search"]').oninput=renderShopItems;
+  section.querySelector('select').onchange=renderShopItems;
+  section.querySelector('[data-create-shop-item]').onclick=()=>openShopItemModal(null,section.dataset.shopItemSection==='listed');
+  section.querySelector('.shop-items').onclick=handleShopItemClick;
+}
 $('#system-select').onchange=async()=>{const id=$('#system-select').value;await flushSave();await selectSystem(id)};
 function updateDestinationFields(){const specific=$('#announce-destination').value==='channel';$('#channel-field').classList.toggle('destination-disabled',!specific);$('#channel').disabled=!specific}
 $('#announce-destination').onchange=updateDestinationFields;
@@ -1645,13 +2106,33 @@ $('#modal-system-enabled').onchange=scheduleSave;
 $('#template-system').onchange=()=>{const selected=!!$('#template-system').value;$('#template-system').classList.toggle('empty-selection',!selected);$('#template-placeholder').classList.toggle('hidden',selected);$('#apply-template').disabled=!selected;$('.template-warning').classList.toggle('hidden',!selected)};
 $('#apply-template').onclick=async()=>{const sourceSystemId=Number($('#template-system').value);if(!sourceSystemId)return;await flushSave();await request(`/api/guilds/${state.guildId}/systems/${state.systemId}/apply-template`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceSystemId})});closeSystemModal();await loadGuild(state.guildId,state.systemId);showSaveToast('Template applied')};
 $('#modal-delete-system').onclick=async()=>{const button=$('#modal-delete-system');if(button.dataset.confirming!=='true'){button.dataset.confirming='true';button.textContent='Are you sure?';return}clearTimeout(saveTimer);saveTimer=null;await request(`/api/guilds/${state.guildId}/systems/${state.systemId}`,{method:'DELETE'});closeSystemModal();await loadGuild(state.guildId);showSaveToast('Leveling system deleted')};
-$('#add-reward').onclick=()=>{$('#reward-list').insertAdjacentHTML('beforeend',rewardRow());$('#no-rewards').classList.add('hidden');scheduleSave()}; $('#reward-list').onclick=e=>{if(e.target.classList.contains('remove')){e.target.closest('.reward-row').remove();$('#no-rewards').classList.toggle('hidden',!!document.querySelector('.reward-row'));scheduleSave()}};
+$('#add-reward').onclick=()=>{$('#reward-list').insertAdjacentHTML('beforeend',rewardRow());$('#no-rewards').classList.add('hidden');scheduleSave()}; $('#reward-list').onclick=e=>{if(e.target.classList.contains('remove')){e.target.closest('.reward-row').remove();$('#no-rewards').classList.toggle('hidden',!!$('#reward-list').childElementCount);scheduleSave()}};
 function scheduleSave(){clearTimeout(saveTimer);saveTimer=setTimeout(()=>{saveTimer=null;save()},650)}
 async function flushSave(){if(!saveTimer)return;clearTimeout(saveTimer);saveTimer=null;await save()}
-function showSaveToast(message,error=false){const toast=$('#save-state');clearTimeout(toastTimer);toast.textContent=message;toast.classList.toggle('error',error);toast.classList.remove('hidden');toastTimer=setTimeout(()=>toast.classList.add('hidden'),2200)}
+function showSaveToast(message,error=false,action){
+  const toast=$('#save-state');
+  const button=$('#save-state-action');
+  const hide=()=>{
+    toast.classList.add('hidden');
+    button.onclick=null;
+  };
+  clearTimeout(toastTimer);
+  $('#save-state-message').textContent=message;
+  button.textContent=action?.label??'';
+  button.classList.toggle('hidden',!action);
+  button.onclick=action?()=>{
+    clearTimeout(toastTimer);
+    hide();
+    action.run();
+  }:null;
+  toast.classList.toggle('error',error);
+  toast.classList.remove('hidden');
+  toastTimer=setTimeout(hide,error?12000:2200);
+  return toastTimer;
+}
 $('#leveling').addEventListener('input',scheduleSave);$('#leveling').addEventListener('change',scheduleSave);$('#rewards').addEventListener('input',scheduleSave);$('#rewards').addEventListener('change',scheduleSave);
 $('#reward-list').addEventListener('change',event=>{if(event.target.classList.contains('reward-role'))syncRewardRoleTint(event.target)});
-async function save(){if(!state.systemId)return;const {guildId,systemId}=state,enabled=$('#modal-system-enabled').checked;const rewards=[...document.querySelectorAll('.reward-row')].map(r=>({level:+r.querySelector('.reward-level').value,roleId:r.querySelector('.reward-role').value})).filter(r=>r.roleId),selected=q=>[...$(q).selectedOptions].map(o=>o.value),channelMode=$('#channel-rule-mode').value,roleMode=$('#role-rule-mode').value;try{await request(`/api/guilds/${state.guildId}/settings`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({systemId:state.systemId,name:$('#system-name').value,contentType:$('#content-type').value,specificWords:$('#specific-words').value,enabled,minXp:$('#min-xp').value,maxXp:$('#max-xp').value,minXpValues:$('#min-xp').value,maxXpValues:$('#max-xp').value,cooldownSeconds:+$('#cooldown').value,announceDestination:$('#announce-destination').value,announceChannelId:$('#channel').value,announceMessage:$('#message').value,rewards,allowedChannelIds:channelMode==='allow'?selected('#allowed-channels'):[],deniedChannelIds:channelMode==='deny'?selected('#denied-channels'):[],allowedRoleIds:roleMode==='allow'?selected('#allowed-roles'):[],deniedRoleIds:roleMode==='deny'?selected('#denied-roles'):[]})});if(guildId!==state.guildId)return;const system=state.data.systems.find(s=>s.id===systemId);if(system){system.name=$('#system-name').value;system.enabled=enabled?1:0;system.specific_words=$('#specific-words').value;system.min_xp_values=$('#min-xp').value;system.max_xp_values=$('#max-xp').value;system.rewards=rewards}if(systemId!==state.systemId)return;renderSystemSelect();$('#reward-count').textContent=rewards.length;showSaveToast('Changes saved')}catch(error){if(guildId!==state.guildId||systemId!==state.systemId)return;if($('#modal-system-enabled').checked===enabled){$('#modal-system-enabled').checked=!!state.data.systems.find(s=>s.id===systemId)?.enabled;renderModuleStatuses()}showSaveToast(error.message,true)}}
+async function save(){if(!state.systemId)return;const {guildId,systemId}=state,enabled=$('#modal-system-enabled').checked;const rewards=[...document.querySelectorAll('#reward-list .reward-row')].map(r=>({level:+r.querySelector('.reward-level').value,roleId:r.querySelector('.reward-role').value,replacePrevious:r.querySelector('.reward-behavior').value==='replace'})).filter(r=>r.roleId),selected=q=>[...$(q).selectedOptions].map(o=>o.value),channelMode=$('#channel-rule-mode').value,roleMode=$('#role-rule-mode').value;try{await request(`/api/guilds/${state.guildId}/settings`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({systemId:state.systemId,name:$('#system-name').value,contentType:$('#content-type').value,specificWords:$('#specific-words').value,enabled,minXp:$('#min-xp').value,maxXp:$('#max-xp').value,minXpValues:$('#min-xp').value,maxXpValues:$('#max-xp').value,cooldownSeconds:+$('#cooldown').value,announceDestination:$('#announce-destination').value,announceChannelId:$('#channel').value,announceMessage:$('#message').value,rewards,allowedChannelIds:channelMode==='allow'?selected('#allowed-channels'):[],deniedChannelIds:channelMode==='deny'?selected('#denied-channels'):[],allowedRoleIds:roleMode==='allow'?selected('#allowed-roles'):[],deniedRoleIds:roleMode==='deny'?selected('#denied-roles'):[]})});if(guildId!==state.guildId)return;const system=state.data.systems.find(s=>s.id===systemId);if(system){system.name=$('#system-name').value;system.enabled=enabled?1:0;system.specific_words=$('#specific-words').value;system.min_xp_values=$('#min-xp').value;system.max_xp_values=$('#max-xp').value;system.rewards=rewards.map(({level,roleId,replacePrevious})=>({level,role_id:roleId,replace_previous:Number(replacePrevious)}))}if(systemId!==state.systemId)return;renderSystemSelect();$('#reward-count').textContent=rewards.length;showSaveToast('Changes saved')}catch(error){if(guildId!==state.guildId||systemId!==state.systemId)return;if($('#modal-system-enabled').checked===enabled){$('#modal-system-enabled').checked=!!state.data.systems.find(s=>s.id===systemId)?.enabled;renderModuleStatuses()}showSaveToast(error.message,true)}}
 async function confirmLogout() {
   if (!window.confirm('Do you want to log out?')) return;
   try {
@@ -1713,13 +2194,15 @@ function openSelectPopup(select){
   closeSelectPopup();
   const menu=document.createElement('div');
   menu.className='select-popup';
+  const isLevelReward = !!select.closest('.economy-level-reward');
+  menu.classList.toggle('economy-level-reward-options', isLevelReward);
   menu.setAttribute('role','listbox');
   const isContentType=select.id==='content-type'||select.id==='economy-content-type';
   const isEconomyContentType=select.id==='economy-content-type';
   const isBonusRole=select.dataset.economyKey==='bonusRole';
   const isModerationRole=['moderation-admin-role','moderation-moderator-role','honeypot-exempt-roles'].includes(select.id);
   const isMultiPicker=isBonusRole||isModerationRole||select.hasAttribute('data-multi-picker');
-  const isSearchable=select.id==='money-audit-channel'||isMultiPicker;
+  const isSearchable=select.id==='money-audit-channel'||isMultiPicker||(isLevelReward&&select.name==='itemId');
   const system=isContentType&&!isEconomyContentType&&state.data?.systems.find(item=>item.id===state.systemId);
   const storedValue=isEconomyContentType?state.data?.economy?.config?.messageContentFilter||'any':isContentType?system?.content_filter||system?.content_type||'any':isBonusRole?state.data?.economy?.config?.bonusRole||select.value:select.value;
   const selectedValues=new Set(String(storedValue||'').split(',').filter(Boolean));
@@ -1803,13 +2286,13 @@ function softlyAnchorSelectPopup(){
   menu.style.top=`${Math.max(5,Math.min(innerHeight-menu.offsetHeight-5,top))}px`;
 }
 document.addEventListener('mousedown',event=>{
-  const select=event.target.closest?.('select:not([multiple])');
-  if(select&&!select.disabled){event.preventDefault();select.focus();openSelectPopup(select);return}
+  const select=event.target.closest?.('select:not([multiple]):enabled');
+  if(select){event.preventDefault();select.focus();openSelectPopup(select);return}
   if(activeSelectPopup?.select===event.target.closest?.('.picker-control'))return;
   if(!event.target.closest?.('.select-popup'))closeSelectPopup();
 },true);
 document.addEventListener('keydown',event=>{
-  if(event.target.matches?.('select:not([multiple])')&&['Enter',' ','ArrowDown','ArrowUp'].includes(event.key)){
+  if(event.target.matches?.('select:not([multiple]):enabled')&&['Enter',' ','ArrowDown','ArrowUp'].includes(event.key)){
     event.preventDefault();
     openSelectPopup(event.target);
   }else if(event.key==='Escape')closeSelectPopup();
@@ -2073,7 +2556,6 @@ selectSystem=async id=>{
 function disableSavedInfo(root=document){root.querySelectorAll('input, textarea').forEach(field=>{field.setAttribute('autocomplete','off');field.setAttribute('data-1p-ignore','true');field.setAttribute('data-lpignore','true');field.setAttribute('data-form-type','other')})}
 disableSavedInfo();
 new MutationObserver(records=>records.forEach(record=>record.addedNodes.forEach(node=>{if(node.nodeType===1){if(node.matches?.('input, textarea'))disableSavedInfo(node.parentElement||document);else disableSavedInfo(node)}}))).observe(document.body,{childList:true,subtree:true});
-const renderShopItemsWithoutIssueBadges=renderShopItems;
 function syncAndPriceGroups(){const allRows=[...document.querySelectorAll('.shop-price-row')],rows=allRows.filter(row=>!row.classList.contains('dragging'));allRows.filter(row=>row.classList.contains('dragging')).forEach(row=>row.classList.remove('and-group','and-group-start','and-group-middle','and-group-end'));rows.forEach((row,index)=>{const connectedBefore=index>0&&row.querySelector('.shop-price-operator').value==='and',connectedAfter=index<rows.length-1&&rows[index+1].querySelector('.shop-price-operator').value==='and';row.classList.toggle('and-group',connectedBefore||connectedAfter);row.classList.toggle('and-group-start',!connectedBefore&&connectedAfter);row.classList.toggle('and-group-middle',connectedBefore&&connectedAfter);row.classList.toggle('and-group-end',connectedBefore&&!connectedAfter)})}
 const syncShopPriceRowsWithoutGroups=syncShopPriceRows;
 syncShopPriceRows=()=>{syncShopPriceRowsWithoutGroups();syncAndPriceGroups()};
@@ -2081,7 +2563,7 @@ document.addEventListener('change',event=>{if(event.target.classList.contains('s
 let shopPriceDrag=null;
 document.addEventListener('pointerdown',event=>{const handle=event.target.closest?.('.shop-price-drag');if(!handle||event.button!==0)return;event.preventDefault();const row=handle.closest('.shop-price-row'),rect=row.getBoundingClientRect(),placeholder=document.createElement('div');placeholder.className='shop-price-placeholder';placeholder.style.height=`${rect.height}px`;row.before(placeholder);row.classList.add('dragging');syncAndPriceGroups();Object.assign(row.style,{position:'fixed',zIndex:'10000',left:`${rect.left}px`,top:`${rect.top}px`,width:`${rect.width}px`,height:`${rect.height}px`,margin:'0'});handle.setPointerCapture?.(event.pointerId);shopPriceDrag={row,handle,placeholder,pointerId:event.pointerId,offsetY:event.clientY-rect.top}});
 document.addEventListener('pointermove',event=>{if(!shopPriceDrag||event.pointerId!==shopPriceDrag.pointerId)return;event.preventDefault();const {row,placeholder,offsetY}=shopPriceDrag,container=$('#shop-item-prices'),rows=[...container.querySelectorAll('.shop-price-row')].filter(item=>item!==row);row.style.top=`${event.clientY-offsetY}px`;const target=rows.find(item=>event.clientY<item.getBoundingClientRect().top+item.getBoundingClientRect().height/2);container.insertBefore(placeholder,target||null)});
-function finishShopPriceDrag(event){if(!shopPriceDrag||event.pointerId!==shopPriceDrag.pointerId)return;const {row,handle,placeholder}=shopPriceDrag;handle.releasePointerCapture?.(event.pointerId);placeholder.replaceWith(row);row.classList.remove('dragging');['position','zIndex','left','top','width','height','margin'].forEach(property=>row.style[property]='');shopPriceDrag=null;syncShopPriceRows()}
+function finishShopPriceDrag(event){if(!shopPriceDrag||event.pointerId!==shopPriceDrag.pointerId)return;const {row,handle,placeholder}=shopPriceDrag;handle.releasePointerCapture?.(event.pointerId);placeholder.replaceWith(row);row.classList.remove('dragging');['position','zIndex','left','top','width','height','margin'].forEach(property=>row.style[property]='');shopPriceDrag=null;syncShopPriceRows();scheduleShopItemSave()}
 document.addEventListener('pointerup',finishShopPriceDrag);
 document.addEventListener('pointercancel',finishShopPriceDrag);
 function shopPaymentGroups(item){const prices=item.prices?.length?item.prices:[{amount:item.price,currencySymbol:state.data.economy?.currencySymbol,name:'Main economy'}];const groups=[];prices.forEach(price=>{if(!groups.length||price.operator!=='and')groups.push([]);groups[groups.length-1].push(price)});return groups}
@@ -2093,43 +2575,42 @@ let shopPaymentTrigger=null;
 function closeShopPaymentOptions(){$('#shop-payment-modal').classList.add('hidden');shopPaymentTrigger?.focus()}
 $('#close-shop-payment').onclick=closeShopPaymentOptions;$('#shop-payment-modal .modal-backdrop').onclick=closeShopPaymentOptions;
 document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('#shop-payment-modal').classList.contains('hidden'))closeShopPaymentOptions()});
-$('#shop-items').addEventListener('click',event=>{const button=event.target.closest('.more-prices');if(!button)return;event.stopImmediatePropagation();const item=state.data.shopItems.find(item=>item.id===Number(button.closest('.shop-item-tile').dataset.id));if(item){shopPaymentTrigger=button;openShopPaymentOptions(item)}},true);
 function shopItemIssue(item) {
   return state.data?.premium?.paused?.shopItems?.[item.id] || item.deactivation_reason;
 }
 
-renderShopItems=()=>{
-  renderShopItemsWithoutIssueBadges();
-  for (const item of state.data?.shopItems ?? []) {
-    const tile = document.querySelector(`.shop-item-tile[data-id="${item.id}"]`);
-    if (!tile) continue;
-    const groups = shopPaymentGroups(item);
-    const visible = groups.length > 2 ? groups.slice(0, 1) : groups;
-    tile.querySelector('.shop-tile-price').innerHTML = visible.map(group =>
-      group.length > 2
-        ? '<div class="shop-payment-group">' + compactShopPrice(group[0]) + `<button class="more-prices" type="button">+${group.length - 1} currencies</button></div>`
-        : shopPaymentMarkup(group)
-    ).join('<span class="shop-price-or">or</span>') + (groups.length > 2 ? `<button class="more-prices" type="button">+${groups.length - 1} payment options</button>` : '');
-    const issue = shopItemIssue(item);
-    if (issue) {
-      tile.classList.add('has-issue');
-      const badge = document.createElement('span');
-      badge.className = 'shop-item-issue-badge';
-      badge.title = issue;
-      badge.setAttribute('aria-label', issue);
-      badge.textContent = '1';
-      tile.append(badge);
-    }
-  }
-};
+function shopTilePayments(item){
+  const groups=shopPaymentGroups(item);
+  const visible=groups.length>2?groups.slice(0,1):groups;
+  const prices=visible.map(group=>group.length>2
+    ?`<div class="shop-payment-group">${compactShopPrice(group[0])}<button class="more-prices" type="button">+${group.length-1} currencies</button></div>`
+    :shopPaymentMarkup(group)).join('<span class="shop-price-or">or</span>');
+  const more=groups.length>2?`<button class="more-prices" type="button">+${groups.length-1} payment options</button>`:'';
+  return `<div class="shop-tile-price">${prices}${more}</div>`;
+}
+
+function shopItemCardMarkup(item,listed){
+  const emoji=shopItemEmoji(item.emoji_id);
+  const icon=emoji?`<img src="${escapeHtml(emoji.url)}" alt=":${escapeHtml(emoji.name)}:">`:'?';
+  const name=escapeHtml(item.name);
+  const issue=shopItemIssue(item);
+  const badge=issue?`<span class="shop-item-issue-badge" title="${escapeHtml(issue)}" aria-label="${escapeHtml(issue)}">1</span>`:'';
+  return `<article class="shop-item-tile${issue?' has-issue':''}" data-id="${item.id}">
+    <div class="shop-tile-icon">${icon}</div>
+    <h3 title="${name}">${name}</h3>
+    ${listed?shopTilePayments(item):''}
+    <button class="remove-shop-item" type="button" title="Delete item">×</button>
+    ${badge}
+  </article>`;
+}
 
 const economyToolbar=document.createElement('section');
 economyToolbar.id='economy-system-toolbar';economyToolbar.className='system-toolbar hidden';
 economyToolbar.innerHTML='<label>ECONOMY SYSTEM<select id="economy-system-select"></select></label><button id="new-economy-system" class="outline">+ New system</button><button id="economy-issues" class="gear-button economy-issues hidden" title="Economy issues" aria-label="Economy issues"><b>!</b><span class="issue-count"></span></button><button id="economy-system-settings" class="gear-button" title="Economy system settings" aria-label="Economy system settings"><img src="/images/gears.png" alt=""></button>';
 $('#economy').before(economyToolbar);
 document.body.insertAdjacentHTML('beforeend','<div id="economy-issues-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="economy-issues-title"><button class="modal-backdrop" aria-label="Close"></button><div class="modal-card"><div class="modal-head"><div><small>ECONOMY</small><h2 id="economy-issues-title">Needs attention</h2></div><button id="close-economy-issues" class="modal-close" type="button" aria-label="Close">×</button></div><div id="economy-issues-list" class="economy-issues-list"></div><div class="shop-modal-actions"><button id="view-affected-shop-items" class="button" type="button">View shop items</button></div></div></div>');
-document.body.insertAdjacentHTML('beforeend','<div id="economy-system-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="economy-system-modal-title"><button class="modal-backdrop" aria-label="Close"></button><div class="modal-card"><div class="modal-head"><div><small>ECONOMY SYSTEM</small><h2 id="economy-system-modal-title">System settings</h2></div><button id="close-economy-system-modal" class="modal-close" type="button" aria-label="Close">×</button></div><label>System name<input id="economy-system-name" maxlength="50" autocomplete="off"></label><div class="modal-toggle"><div><b>System enabled</b><small>Members can use and earn this currency.</small></div><label class="switch"><input id="economy-system-enabled" type="checkbox"><span></span></label></div><div class="modal-toggle"><div><b>Activity commands</b><small id="economy-activity-help">Daily and work rewards use this currency. Enable in only one system.</small></div><label class="switch"><input id="economy-activity-enabled" type="checkbox" aria-label="Activity commands"><span></span></label></div><div class="template-zone"><div><b>Use another system as template</b><small>Copies currency settings without copying member balances or shop items.</small></div><div class="template-controls"><div class="template-select-wrap"><select id="economy-template-system"></select><span id="economy-template-placeholder">No system selected</span></div><button id="apply-economy-template" type="button" disabled>Apply template</button></div><p id="economy-template-warning" class="template-warning hidden">Applying replaces this system\'s currency, limits, earning settings, access rules, and custom names. Member balances are kept.</p></div><div class="danger-zone"><div><b>Delete economy system</b><small>This permanently removes its currency balances and settings.</small></div><button id="delete-economy-system" type="button">Delete system</button></div></div></div>');
-function switchEconomySystem(id){const system=(state.data.economySystems||[]).find(entry=>entry.id===Number(id));if(!system)return;state.economySystemId=system.id;state.data.economy={...state.data.economy,systemId:system.id,currencySymbol:system.currency_symbol,startingBalance:system.starting_balance,maxCashBalance:system.max_cash_balance,maxBankBalance:system.max_bank_balance,config:{activityCommandsEnabled:false,...(system.config||{}),...(state.data.economySharedNames||{})}};renderEconomy();renderEconomyRules();renderShopItems();loadEconomyLeaderboard(1)}
+document.body.insertAdjacentHTML('beforeend','<div id="economy-system-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="economy-system-modal-title"><button class="modal-backdrop" aria-label="Close"></button><div class="modal-card"><div class="modal-head"><div><small>ECONOMY SYSTEM</small><h2 id="economy-system-modal-title">System settings</h2></div><button id="close-economy-system-modal" class="modal-close" type="button" aria-label="Close">×</button></div><label>System name<input id="economy-system-name" maxlength="50" autocomplete="off"></label><div class="modal-toggle"><div><b>System enabled</b><small>Members can use and earn this currency.</small></div><label class="switch"><input id="economy-system-enabled" type="checkbox" role="switch" aria-label="System enabled"><span></span></label></div><div class="modal-toggle"><div><b>Activity commands</b><small id="economy-activity-help">Daily and work rewards use this currency. Enable in only one system.</small></div><label class="switch"><input id="economy-activity-enabled" type="checkbox" role="switch" aria-describedby="economy-activity-help" aria-label="Activity commands"><span></span></label></div><div class="template-zone"><div><b>Use another system as template</b><small>Copies currency settings without copying member balances or shop items.</small></div><div class="template-controls"><div class="template-select-wrap"><select id="economy-template-system"></select><span id="economy-template-placeholder">No system selected</span></div><button id="apply-economy-template" type="button" disabled>Apply template</button></div><p id="economy-template-warning" class="template-warning hidden">Applying replaces this system\'s currency, limits, earning settings, access rules, and custom names. Member balances are kept.</p></div><div class="danger-zone"><div><b>Delete economy system</b><small>This permanently removes its currency balances and settings.</small></div><button id="delete-economy-system" type="button">Delete system</button></div></div></div>');
+function switchEconomySystem(id){const system=(state.data.economySystems||[]).find(entry=>entry.id===Number(id));if(!system)return;state.economySystemId=system.id;state.data.economy={...state.data.economy,systemId:system.id,currencySymbol:system.currency_symbol,startingBalance:system.starting_balance,maxCashBalance:system.max_cash_balance,maxBankBalance:system.max_bank_balance,config:{activityCommandsEnabled:false,...(system.config||{}),...(state.data.economySharedNames||{})}};renderEconomy();renderEconomyRules();renderShopItems();if(!$('#economy').classList.contains('hidden')&&$('.economy-child.active')?.dataset.economyPage==='role-rewards')void renderEconomyLevelRewards();loadEconomyLeaderboard(1)}
 function renderEconomySystemSelect() {
   renderModuleStatuses();
   const systems = state.data?.economySystems ?? [];
@@ -2146,10 +2627,79 @@ $('#economy-system-select').onchange=async event=>{
   renderSelectedSystemPause(event.target, state.data.economySystems, state.economySystemId, state.data.premium?.systemLimit ?? 2);
 };
 $('#new-economy-system').onclick=async()=>{try{const system=await request(`/api/guilds/${state.guildId}/economy/systems`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});system.config=JSON.parse(system.config_json||'{}');state.data.economySystems.push(system);renderEconomySystemSelect();switchEconomySystem(system.id);showSaveToast('Economy system created')}catch(error){showSaveToast(error.message,true)}};
-function closeEconomySystemModal(){$('#economy-system-modal').classList.add('hidden');$('#delete-economy-system').dataset.confirming='false';$('#delete-economy-system').textContent='Delete system'}
-$('#economy-system-settings').onclick=()=>{const system=state.data.economySystems.find(entry=>entry.id===state.economySystemId),templates=state.data.economySystems.filter(entry=>entry.id!==state.economySystemId);if(!system)return;$('#economy-system-name').value=system.name;$('#economy-system-enabled').checked=system.enabled!==0;const activityOwner=state.data.economySystems.find(entry=>String(entry.config?.activityCommandsEnabled)==='true'&&entry.id!==system.id);$('#economy-activity-enabled').checked=String(system.config?.activityCommandsEnabled)==='true';$('#economy-activity-enabled').disabled=!!activityOwner;$('#economy-activity-help').textContent=activityOwner?`Disable activity commands in ${activityOwner.name} before enabling them here.`:'Daily and work rewards use this currency. Enable in only one system.';$('#economy-template-system').innerHTML=templates.length?'<option value="">-</option>'+templates.map(entry=>`<option value="${entry.id}">${escapeHtml(entry.name)}</option>`).join(''):'<option value="">No other systems available</option>';$('#economy-template-system').value='';$('#economy-template-placeholder').textContent=templates.length?'No system selected':'No other systems available';$('#economy-template-placeholder').classList.remove('hidden');$('#apply-economy-template').disabled=true;$('#economy-template-warning').classList.add('hidden');$('#delete-economy-system').disabled=state.data.economySystems.length===1;$('#economy-system-modal').classList.remove('hidden');$('#economy-system-name').focus()};
-$('#close-economy-system-modal').onclick=closeEconomySystemModal;$('#economy-system-modal .modal-backdrop').onclick=closeEconomySystemModal;
+let economySystemModalId=null;
+let returnFromEconomySystemModal=null;
 let economySystemSettingsTimer;
+let economySystemSettingsWrite;
+let closingEconomySystemModal=false;
+
+function openEconomySystemModal(systemId,afterClose=null){
+  const systems=state.data.economySystems;
+  const system=systems.find(entry=>entry.id===systemId);
+  if(!system)return false;
+  economySystemModalId=system.id;
+  returnFromEconomySystemModal=afterClose;
+  const templates=systems.filter(entry=>entry.id!==system.id);
+  const activityOwner=templates.find(entry=>String(entry.config?.activityCommandsEnabled)==='true');
+  $('#economy-system-name').value=system.name;
+  $('#economy-system-enabled').checked=Boolean(system.enabled);
+  $('#economy-activity-enabled').checked=String(system.config?.activityCommandsEnabled)==='true';
+  $('#economy-activity-enabled').disabled=Boolean(activityOwner);
+  $('#economy-activity-help').textContent=activityOwner
+    ?`Disable activity commands in ${activityOwner.name} before enabling them here.`
+    :'Daily and work rewards use this currency. Enable in only one system.';
+  $('#economy-template-system').innerHTML=templates.length
+    ?'<option value="">-</option>'+templates.map(entry=>`<option value="${entry.id}">${escapeHtml(entry.name)}</option>`).join('')
+    :'<option value="">No other systems available</option>';
+  $('#economy-template-system').value='';
+  $('#economy-template-placeholder').textContent=templates.length?'No system selected':'No other systems available';
+  $('#economy-template-placeholder').classList.remove('hidden');
+  $('#apply-economy-template').disabled=true;
+  $('#delete-economy-system').disabled=systems.length===1;
+  $('#economy-system-modal').classList.remove('hidden');
+  return true;
+}
+
+async function openShopListingSettings(editor,systemId){
+  clearTimeout(editor.timer);
+  if(editor.pending)await editor.pending;
+  if(shopItemEditor!==editor||state.data!==editor.data||editor.closing)return;
+  const shopModal=$('#shop-item-modal');
+  const opened=openEconomySystemModal(systemId,()=>{
+    if(shopItemEditor!==editor||state.data!==editor.data)return;
+    syncShopPriceRows();
+    shopModal.classList.remove('hidden');
+    $('#create-shop-item').focus();
+  });
+  if(opened){
+    shopModal.classList.add('hidden');
+    $('#economy-system-enabled').focus();
+  }
+}
+
+async function closeEconomySystemModal(){
+  if(closingEconomySystemModal)return;
+  closingEconomySystemModal=true;
+  try{
+    while(economySystemSettingsTimer||economySystemSettingsWrite){
+      await (economySystemSettingsTimer?saveEconomySystemSettings():economySystemSettingsWrite);
+    }
+    $('#economy-system-modal').classList.add('hidden');
+    $('#delete-economy-system').dataset.confirming='false';
+    $('#delete-economy-system').textContent='Delete system';
+    economySystemModalId=null;
+    const resume=returnFromEconomySystemModal;
+    returnFromEconomySystemModal=null;
+    if(resume)resume();
+  }finally{closingEconomySystemModal=false}
+}
+
+$('#economy-system-settings').onclick=()=>{
+  if(openEconomySystemModal(state.economySystemId))$('#economy-system-name').focus();
+};
+$('#close-economy-system-modal').onclick=closeEconomySystemModal;
+$('#economy-system-modal .modal-backdrop').onclick=closeEconomySystemModal;
+
 async function updateEconomySystemSettings(system, fields) {
   const guildId = state.guildId;
   const updated = await request(`/api/guilds/${guildId}/economy/systems/${system.id}`, {
@@ -2161,26 +2711,78 @@ async function updateEconomySystemSettings(system, fields) {
   Object.assign(system,updated,{config:JSON.parse(updated.config_json||'{}')});if(state.data.economy?.systemId===system.id)state.data.economy.config.activityCommandsEnabled=system.config.activityCommandsEnabled;updateActivityCommandFields();const affected=new Set(updated.deactivatedShopItemIds||[]);state.data.shopItems.forEach(item=>{if(affected.has(item.id)){item.listed=0;item.deactivation_reason=`The connected economy system “${system.name}” is disabled.`}});renderEconomySystemSelect();renderShopItems();renderEconomyIssues();showSaveToast(affected.size?`System saved · ${affected.size} shop item${affected.size===1?'':'s'} deactivated`:'System settings saved')
 }
 
-async function saveEconomySystemSettings() {
+function saveEconomySystemSettings() {
   clearTimeout(economySystemSettingsTimer);
   economySystemSettingsTimer = null;
-  const system = state.data.economySystems.find(entry => entry.id === state.economySystemId);
-  try {
-    await updateEconomySystemSettings(system, {
-      name: $('#economy-system-name').value,
-      enabled: $('#economy-system-enabled').checked,
-      activityCommandsEnabled: $('#economy-activity-enabled').checked
-    });
-  } catch (error) {
-    showSaveToast(error.message, true);
-  }
+  const system = state.data.economySystems.find(entry => entry.id === economySystemModalId);
+  if (!system) return;
+  const fields = {
+    name: $('#economy-system-name').value,
+    enabled: $('#economy-system-enabled').checked,
+    activityCommandsEnabled: $('#economy-activity-enabled').checked
+  };
+  const data = state.data;
+  const write = Promise.resolve(economySystemSettingsWrite)
+    .then(() => { if (data === state.data) return updateEconomySystemSettings(system, fields); })
+    .catch(error => showSaveToast(error.message, true))
+    .finally(() => { if (economySystemSettingsWrite === write) economySystemSettingsWrite = null; });
+  economySystemSettingsWrite = write;
+  return write;
 }
 
 function scheduleEconomySystemSettingsSave(){clearTimeout(economySystemSettingsTimer);economySystemSettingsTimer=setTimeout(saveEconomySystemSettings,650)}
 $('#economy-system-name').oninput=scheduleEconomySystemSettingsSave;$('#economy-system-enabled').onchange=scheduleEconomySystemSettingsSave;$('#economy-activity-enabled').onchange=scheduleEconomySystemSettingsSave;
 $('#economy-template-system').onchange=()=>{const selected=!!$('#economy-template-system').value;$('#economy-template-placeholder').classList.toggle('hidden',selected);$('#apply-economy-template').disabled=!selected;$('#economy-template-warning').classList.toggle('hidden',!selected)};
-$('#apply-economy-template').onclick=async()=>{const sourceSystemId=Number($('#economy-template-system').value);if(!sourceSystemId)return;try{clearTimeout(economySystemSettingsTimer);await flushEconomySave();const updated=await request(`/api/guilds/${state.guildId}/economy/systems/${state.economySystemId}/apply-template`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceSystemId})}),system=state.data.economySystems.find(entry=>entry.id===state.economySystemId);Object.assign(system,updated,{config:JSON.parse(updated.config_json||'{}')});switchEconomySystem(state.economySystemId);closeEconomySystemModal();showSaveToast('Template applied')}catch(error){showSaveToast(error.message,true)}};
-$('#delete-economy-system').onclick=async event=>{const button=event.currentTarget;if(button.disabled)return;if(button.dataset.confirming!=='true'){button.dataset.confirming='true';button.textContent='Are you sure?';return}try{clearTimeout(economySaveTimer);clearTimeout(economySystemSettingsTimer);economySaveTimer=null;economySystemSettingsTimer=null;const deletedId=state.economySystemId,deletedSystem=state.data.economySystems.find(entry=>entry.id===deletedId),affected=state.data.shopItems.filter(item=>(item.prices||[]).some(price=>Number(price.systemId)===deletedId));await request(`/api/guilds/${state.guildId}/economy/systems/${deletedId}`,{method:'DELETE'});affected.forEach(item=>{item.listed=0;item.deactivation_reason=`The connected economy system “${deletedSystem?.name||'Unknown system'}” was deleted.`});state.data.economySystems=state.data.economySystems.filter(entry=>entry.id!==deletedId);state.economySystemId=state.data.economySystems[0].id;renderEconomySystemSelect();switchEconomySystem(state.economySystemId);renderEconomyIssues();closeEconomySystemModal();showSaveToast(`Economy system deleted${affected.length?` · ${affected.length} shop item${affected.length===1?'':'s'} deactivated`:''}`)}catch(error){showSaveToast(error.message,true)}};
+$('#apply-economy-template').onclick=async()=>{
+  const sourceSystemId=Number($('#economy-template-system').value);
+  if(!sourceSystemId)return;
+  const targetId=economySystemModalId;
+  try{
+    clearTimeout(economySystemSettingsTimer);
+    economySystemSettingsTimer=null;
+    await economySystemSettingsWrite;
+    await flushEconomySave();
+    const updated=await request(`/api/guilds/${state.guildId}/economy/systems/${targetId}/apply-template`,{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sourceSystemId})
+    });
+    const system=state.data.economySystems.find(entry=>entry.id===targetId);
+    Object.assign(system,updated,{config:JSON.parse(updated.config_json||'{}')});
+    if(state.economySystemId===targetId)switchEconomySystem(targetId);
+    await closeEconomySystemModal();
+    showSaveToast('Template applied');
+  }catch(error){showSaveToast(error.message,true)}
+};
+$('#delete-economy-system').onclick=async event=>{
+  const button=event.currentTarget;
+  if(button.disabled)return;
+  if(button.dataset.confirming!=='true'){
+    button.dataset.confirming='true';
+    button.textContent='Are you sure?';
+    return;
+  }
+  const deletedId=economySystemModalId;
+  try{
+    clearTimeout(economySaveTimer);
+    clearTimeout(economySystemSettingsTimer);
+    economySaveTimer=null;
+    economySystemSettingsTimer=null;
+    await economySystemSettingsWrite;
+    const deletedSystem=state.data.economySystems.find(entry=>entry.id===deletedId);
+    const affected=state.data.shopItems.filter(item=>(item.prices||[]).some(price=>Number(price.systemId)===deletedId));
+    await request(`/api/guilds/${state.guildId}/economy/systems/${deletedId}`,{method:'DELETE'});
+    affected.forEach(item=>{
+      item.listed=0;
+      item.deactivation_reason=`The connected economy system “${deletedSystem?.name||'Unknown system'}” was deleted.`;
+    });
+    state.data.economySystems=state.data.economySystems.filter(entry=>entry.id!==deletedId);
+    renderEconomySystemSelect();
+    switchEconomySystem(state.economySystemId);
+    renderEconomyIssues();
+    await closeEconomySystemModal();
+    showSaveToast(affected.length?`Economy system deleted · ${affected.length} shop item${affected.length===1?'':'s'} deactivated`:'Economy system deleted');
+  }catch(error){showSaveToast(error.message,true)}
+};
+
 function renderEconomyIssues(){
   const issues = (state.data?.shopItems ?? []).map(item => ({ name: item.name, reason: shopItemIssue(item) })).filter(item => item.reason);
   const button = $('#economy-issues');
@@ -2192,7 +2794,14 @@ function renderEconomyIssues(){
 }
 function closeEconomyIssues(){$('#economy-issues-modal').classList.add('hidden')}
 $('#economy-issues').onclick=()=>{renderEconomyIssues();$('#economy-issues-modal').classList.remove('hidden')};$('#close-economy-issues').onclick=closeEconomyIssues;$('#economy-issues-modal .modal-backdrop').onclick=closeEconomyIssues;
-$('#view-affected-shop-items').onclick=()=>{closeEconomyIssues();showEconomyPage('shop')};
+$('#view-affected-shop-items').onclick=()=>{
+  closeEconomyIssues();
+  showEconomyPage('shop');
+  for(const section of document.querySelectorAll('[data-shop-item-section]')){
+    const listed=section.dataset.shopItemSection==='listed';
+    if(state.data.shopItems.some(item=>Boolean(item.listed)===listed&&shopItemIssue(item)))section.open=true;
+  }
+};
 
 let autoModRequestId=0;
 let autoModRules=[];
@@ -2599,6 +3208,10 @@ function applyPremiumStatus(premium) {
   const previous = state.data.premium;
   if (JSON.stringify(previous) === JSON.stringify(premium)) return;
   state.data.premium = premium;
+  if (creatorAlertView?.guildId === state.guildId) {
+    creatorAlertView.customWebhookAvatars = premium.active;
+    updateCreatorAvatarAvailability(creatorAlertView);
+  }
   renderPremium();
   if (previous.systemLimit !== premium.systemLimit) {
     renderSystemSelect();
@@ -2875,8 +3488,17 @@ function renderServerRail(guilds){
   const list=$('#server-rail-list');list.replaceChildren(serverSelectionFrame);
   for(const guild of guilds){
     const button=document.createElement('button');button.type='button';button.className='server-rail-button';button.dataset.serverId=guild.id;button.title=guild.name;setServerPremiumIndicator(button, guild.premiumActive, guild.premiumPaused);
-    if(guild.icon&&/^\d+$/.test(guild.id)&&/^[a-zA-Z0-9_]+$/.test(guild.icon)){
-      const image=document.createElement('img');image.src='https://cdn.discordapp.com/icons/'+guild.id+'/'+guild.icon+'.png?size=80';image.alt='';image.addEventListener('error',()=>{button.textContent=guild.name.slice(0,1).toUpperCase();});button.append(image);
+    const previewIcon = /^\/images\/[a-z0-9-]+\.png$/i.test(guild.previewIcon ?? '') ? guild.previewIcon : '';
+    const discordIcon = guild.icon && /^\d+$/.test(guild.id) && /^[a-zA-Z0-9_]+$/.test(guild.icon)
+      ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=80`
+      : '';
+    if (previewIcon || discordIcon) {
+      const image = document.createElement('img');
+      image.src = previewIcon || discordIcon;
+      image.alt = '';
+      image.draggable = false;
+      image.addEventListener('error', () => { button.textContent = guild.name.slice(0, 1).toUpperCase(); });
+      button.append(image);
     }else button.textContent=guild.name.slice(0,1).toUpperCase();
     button.onclick=async()=>{
       if (serverSwitchPending || !state.data || state.guildId === guild.id) return;

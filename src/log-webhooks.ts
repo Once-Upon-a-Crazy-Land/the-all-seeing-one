@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { PermissionFlagsBits, type Guild, type MessageCreateOptions, type WebhookMessageCreateOptions } from "discord.js";
 
 export type LogKind = "moderation" | "economy";
-const moderationAvatar = readFileSync("public/assets/modlogs.png");
+const logAvatar = readFileSync("public/assets/logcogs.png");
 const avatarApplied = new Set<string>();
 const pending = new Map<string, Promise<any>>();
 export async function ensureLogWebhook(guild: Guild, channel: any, kind: LogKind) {
@@ -17,9 +17,9 @@ export async function ensureLogWebhook(guild: Guild, channel: any, kind: LogKind
       lookup = (async () => {
         const hooks = await channel.fetchWebhooks();
         const existing = hooks.find((hook: any) => hook.owner?.id === guild.client.user.id && hook.name === "Crazyland " + kind + " logs" && hook.token);
-        const hook = existing || await channel.createWebhook({ name: "Crazyland " + kind + " logs", ...(kind === "moderation" ? { avatar: moderationAvatar } : {}), reason: "Separate log identity" });
-        if (kind === "moderation" && !avatarApplied.has(hook.id)) {
-          if (existing) await hook.edit({ avatar: moderationAvatar, reason: "Moderation log avatar" });
+        const hook = existing || await channel.createWebhook({ name: "Crazyland " + kind + " logs", avatar: logAvatar, reason: "Separate log identity" });
+        if (!avatarApplied.has(hook.id)) {
+          if (existing) await hook.edit({ avatar: logAvatar, reason: "Log webhook avatar" });
           avatarApplied.add(hook.id);
         }
         return hook;
@@ -31,7 +31,7 @@ export async function ensureLogWebhook(guild: Guild, channel: any, kind: LogKind
 export async function sendLog(guild: Guild, channel: any, kind: LogKind, payload: MessageCreateOptions) {
   try {
     const hook = await ensureLogWebhook(guild, channel, kind);
-    return await hook.send({ ...payload, withComponents: true, username: kind === "moderation" ? "Crazyland Moderation" : "Crazyland Economy", avatarURL: kind === "moderation" ? undefined : guild.client.user.displayAvatarURL(), allowedMentions: { parse: [] } } as WebhookMessageCreateOptions);
+    return await hook.send({ ...payload, withComponents: true, username: kind === "moderation" ? "Crazyland Moderation" : "Crazyland Economy", avatarURL: undefined, allowedMentions: { parse: [] } } as WebhookMessageCreateOptions);
   } catch (error) {
     console.error("Webhook log failed; sending as bot", error);
     return channel.send(payload);

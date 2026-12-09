@@ -11,9 +11,82 @@ type ShopItem = { id: number; name: string; price: number; description: string; 
 type EconomySystem = { id: number; name: string; currency_symbol: string; starting_balance: number; max_cash_balance: number; max_bank_balance: number; config_json: string };
 type ShopPrice = { system_id: number; amount: number; name: string; currency_symbol: string; config_json: string; join_operator: "and" | "or" };
 
-const addInventory = db.prepare(`INSERT INTO economy_inventory (guild_id,user_id,item_id,quantity) VALUES (?,?,?,1)
-  ON CONFLICT(guild_id,user_id,item_id) DO UPDATE SET quantity=quantity+1`);
+const addInventory = db.prepare(`INSERT INTO economy_inventory (guild_id,user_id,item_id,quantity) VALUES (?,?,?,?)
+  ON CONFLICT(guild_id,user_id,item_id) DO UPDATE SET quantity=MIN(${Number.MAX_SAFE_INTEGER}, quantity+excluded.quantity)`);
+const badgeInventory = `
+  FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id AND s.guild_id=i.guild_id
+  WHERE i.guild_id=? AND i.user_id=? AND i.quantity>0 AND s.is_badge=1 AND s.emoji_id IS NOT NULL`;
+const listBadges = db.prepare(`SELECT s.id,s.name,s.emoji_id,i.badge_slot ${badgeInventory} ORDER BY s.name COLLATE NOCASE,s.id`);
+const levelCardBadges = db.prepare(`SELECT s.emoji_id ${badgeInventory} AND i.badge_slot IS NOT NULL ORDER BY i.badge_slot`);
+const equipBadge = db.prepare(`
+  UPDATE economy_inventory AS owned SET badge_slot=(
+    SELECT slot FROM (SELECT 1 AS slot UNION ALL SELECT 2 UNION ALL SELECT 3)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM economy_inventory equipped
+      WHERE equipped.guild_id=owned.guild_id AND equipped.user_id=owned.user_id AND equipped.badge_slot=slot
+    ) ORDER BY slot LIMIT 1
+  )
+  WHERE owned.guild_id=? AND owned.user_id=? AND owned.item_id=? AND owned.quantity>0 AND owned.badge_slot IS NULL
+    AND EXISTS (
+      SELECT 1 FROM economy_shop_items s
+      WHERE s.id=owned.item_id AND s.guild_id=owned.guild_id AND s.is_badge=1 AND s.emoji_id IS NOT NULL
+    )
+  RETURNING badge_slot
+`);
+const unequipBadge = db.prepare(`UPDATE economy_inventory SET badge_slot=NULL
+  WHERE guild_id=? AND user_id=? AND item_id=? AND badge_slot IS NOT NULL`);
 const recordTransaction = db.prepare("INSERT INTO economy_transactions (guild_id,user_id,other_user_id,action,amount,details,created_at) VALUES (?,?,?,?,?,?,?)");
+const levelRewards = db.prepare(`
+  SELECT economy.*, reward.level, reward.item_id, reward.amount
+  FROM economy_level_rewards reward
+  JOIN economy_systems economy ON economy.id=reward.economy_system_id
+  LEFT JOIN economy_shop_items item ON item.id=reward.item_id AND item.guild_id=economy.guild_id AND item.inventory_item=1
+  WHERE reward.level>? AND reward.level<=?
+    AND economy.guild_id=? AND economy.enabled=1 AND economy.deleted=0
+    AND (reward.item_id IS NULL OR item.id IS NOT NULL)
+    AND (
+      (reward.source_leveling_system_id IS NULL AND reward.level>?)
+      OR reward.source_leveling_system_id=?
+    )
+  ORDER BY reward.level, reward.id
+`);
+const otherSystemBestLevel = db.prepare(`
+  SELECT MAX(progress.level) AS level FROM leveling_systems system
+  JOIN system_progress progress ON progress.system_id=system.id
+  WHERE system.guild_id=? AND system.id!=? AND progress.user_id=?
+`);
+const memberBestLevel = db.prepare(`
+  SELECT MAX(progress.level) AS level FROM leveling_systems system
+  JOIN system_progress progress ON progress.system_id=system.id
+  WHERE system.guild_id=? AND progress.user_id=?
+`);
+const creditLevelCash = db.prepare("UPDATE economy_balances SET username=?,cash=cash+? WHERE system_id=? AND user_id=?");
+
+export function equippedBadgeIcons(guildId: string, userId: string) {
+  return (levelCardBadges.all(guildId, userId) as Array<{ emoji_id: string }>).map(badge => badge.emoji_id);
+}
+
+// Called in the same transaction that advances the member's XP.
+export function awardEconomyLevelRewards(guildId: string, levelingSystemId: number, previousLevel: number, level: number, userId: string, username: string, earnedAt: number) {
+  if (level <= previousLevel || !systemModuleEnabled(guildId, "levels") || !systemModuleEnabled(guildId, "economy")) return;
+  const otherBest = otherSystemBestLevel.get(guildId, levelingSystemId, userId) as { level: number | null };
+  const previousBest = Math.max(previousLevel, otherBest.level ?? 0);
+  const rewards = levelRewards.all(previousLevel, level, guildId, previousBest, levelingSystemId) as Array<EconomySystem & { level: number; item_id: number | null; amount: number }>;
+  const availableSystems = new Set([...new Set(rewards.map(reward => reward.id))].filter(id => systemAvailable(guildId, "economy", id)));
+  for (const reward of rewards) {
+    if (!availableSystems.has(reward.id)) continue;
+    if (reward.item_id !== null) {
+      addInventory.run(guildId, userId, reward.item_id, reward.amount);
+      continue;
+    }
+
+    const account = accountForSystem(reward, userId, username);
+    const credited = Math.min(reward.amount, Math.max(0, reward.max_cash_balance - account.cash));
+    if (!credited) continue;
+    creditLevelCash.run(username, credited, reward.id, userId);
+    recordTransaction.run(guildId, userId, null, "level reward", credited, `Level ${reward.level} [currency:${reward.id}]`, earnedAt);
+  }
+}
 const economyEmoji = "<:crazygears:1553368966850813963>";
 const cartEmoji = "<:cart:1554529987061616720>";
 const listedShopItem = "guild_id=? AND listed=1 AND (expires_at IS NULL OR expires_at>?) AND id NOT IN (SELECT value FROM json_each(?))";
@@ -27,17 +100,32 @@ function shopItemsForModal(action: "buy" | "use", guildId: string, userId: strin
   }
   return db.prepare(`SELECT s.id,s.name,s.description,s.emoji_id,i.quantity
     FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id
-    WHERE i.guild_id=? AND i.user_id=? AND i.quantity>0 AND s.usable=1
+    WHERE i.guild_id=? AND i.user_id=? AND i.quantity>0 AND s.usable=1 AND s.is_badge=0
     AND s.id NOT IN (SELECT value FROM json_each(?)) ORDER BY s.name LIMIT 25`).all(guildId, userId, pausedIds) as ModalItem[];
 }
 
-function meetsShopRequirements(item: ShopItem, event: "buy" | "use", guildId: string, userId: string, member: GuildMember) {
-  const requirements = JSON.parse(item.requirements_json || "[]") as Array<{ type?: string; roleId?: string; itemId?: string | number; value?: string; event?: string }>;
-  return requirements.filter(r => !r.event || r.event === event || r.event === "both").every(r => {
-    if (r.type === "role") return member.roles.cache.has(String(r.roleId || r.value || ""));
-    if (r.type === "item") return Boolean(db.prepare("SELECT 1 FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id AND s.guild_id=i.guild_id WHERE i.guild_id=? AND i.user_id=? AND i.item_id=? AND i.quantity>0").get(guildId, userId, Number(r.itemId || r.value || 0)));
-    return false;
+function shopRequirementFailure(item: ShopItem, event: "buy" | "use", guildId: string, userId: string, member: GuildMember) {
+  const requirements = JSON.parse(item.requirements_json || "[]") as Array<{
+    type?: string; roleId?: string; itemId?: string | number; level?: number; value?: string; event?: string;
+  }>;
+  const unmet = requirements.find(requirement => {
+    if (requirement.type === "level") {
+      if (event !== "buy") return false;
+      const currentLevel = Number(memberBestLevel.get(guildId, userId)?.level ?? 0);
+      return currentLevel < (requirement.level ?? Infinity);
+    }
+    if (requirement.event && requirement.event !== event && requirement.event !== "both") return false;
+    if (requirement.type === "role") return !member.roles.cache.has(String(requirement.roleId || requirement.value || ""));
+    if (requirement.type === "item") {
+      return !db.prepare(`SELECT 1 FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id AND s.guild_id=i.guild_id
+        WHERE i.guild_id=? AND i.user_id=? AND i.item_id=? AND i.quantity>0`).get(guildId, userId, Number(requirement.itemId || requirement.value || 0));
+    }
+    return true;
   });
+  if (unmet?.type === "level") {
+    return unmet.level ? `You need Level ${unmet.level} or higher to buy this item.` : "You do not meet this item's level requirement.";
+  }
+  if (unmet) return "You do not meet this item's role or item requirements.";
 }
 
 function configFor(guildId: string) {
@@ -123,14 +211,15 @@ function priceCurrencyName(price: ShopPrice) {
   }
   catch { return price.name; }
 }
-function replyV2(interaction: RepliableInteraction, title: string, body: string, ephemeral = false) {
-  const container = new ContainerBuilder().setAccentColor(0xf45f77);
-  container
+function economyMessage(title: string, body: string) {
+  return new ContainerBuilder().setAccentColor(0xf45f77)
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(`${economyEmoji} **${title}**`))
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(body));
+}
+function replyV2(interaction: RepliableInteraction, title: string, body: string, ephemeral = false) {
   return interaction.reply({
-    components: [container],
+    components: [economyMessage(title, body)],
     allowedMentions: { parse: [] },
     flags: ephemeral ? MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral : MessageFlags.IsComponentsV2
   });
@@ -337,7 +426,8 @@ async function purchaseItem(interaction: EconomyInteraction, itemId: number, gro
   const item = db.prepare("SELECT * FROM economy_shop_items WHERE guild_id=? AND id=? AND listed=1 AND (expires_at IS NULL OR expires_at>?)").get(guildId, itemId, new Date().toISOString()) as ShopItem | undefined;
   if (!item || (!item.unlimited_stock && item.stock < 1)) return respond("Item unavailable", "That item is unavailable.", true);
   const member = interaction.member as GuildMember;
-  if (!meetsShopRequirements(item, "buy", guildId, interaction.user.id, member)) return respond("Requirements not met", "You do not meet this item's role or item requirements.", true);
+  const requirementFailure = shopRequirementFailure(item, "buy", guildId, interaction.user.id, member);
+  if (requirementFailure) return respond("Requirements not met", requirementFailure, true);
   const selectedGroup = priceGroups(pricesFor(item.id))[groupIndex];
   if (!selectedGroup) return respond("Price unavailable", "That price option is no longer available.", true);
   const systems = systemsFor(guildId);
@@ -348,10 +438,17 @@ async function purchaseItem(interaction: EconomyInteraction, itemId: number, gro
     const cashName = label(systemConfig(missing.system), "cashName", "Cash");
     return respond(`Insufficient ${cashName.toLowerCase()}`, `You do not have enough ${missing.system.name}.`, true);
   }
-  for (const charge of charges) db.prepare("UPDATE economy_balances SET username=?,cash=?,bank=? WHERE system_id=? AND user_id=?").run(interaction.user.username, charge.value.cash - charge.price.amount, charge.value.bank, charge.system.id, interaction.user.id);
-  if (item.inventory_item) addInventory.run(guildId, interaction.user.id, item.id);
-  if (!item.unlimited_stock) db.prepare("UPDATE economy_shop_items SET stock=stock-1 WHERE guild_id=? AND id=? AND stock>0").run(guildId, item.id);
-  for (const charge of charges) recordTransaction.run(guildId, interaction.user.id, null, "buy", -charge.price.amount, `${item.name} [currency:${charge.system.id}]`, Date.now());
+  db.exec("BEGIN");
+  try {
+    for (const charge of charges) db.prepare("UPDATE economy_balances SET username=?,cash=?,bank=? WHERE system_id=? AND user_id=?").run(interaction.user.username, charge.value.cash - charge.price.amount, charge.value.bank, charge.system.id, interaction.user.id);
+    if (item.inventory_item) addInventory.run(guildId, interaction.user.id, item.id, 1);
+    if (!item.unlimited_stock) db.prepare("UPDATE economy_shop_items SET stock=stock-1 WHERE guild_id=? AND id=? AND stock>0").run(guildId, item.id);
+    for (const charge of charges) recordTransaction.run(guildId, interaction.user.id, null, "buy", -charge.price.amount, `${item.name} [currency:${charge.system.id}]`, Date.now());
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
   const actions = JSON.parse(item.actions_json || "[]") as Array<{ type?: string; value?: string; event?: string }>;
   for (const action of actions.filter(a => !a.event || a.event === "buy" || a.event === "both")) {
     if (action.type === "role" && action.value) await member.roles.add(action.value).catch(console.error);
@@ -421,8 +518,73 @@ function shopPage(interaction: EconomyInteraction, requestedPage = 0, ownerId = 
   return container;
 }
 
+const badgePageSize = 25;
+
+function badgePicker(interaction: ButtonInteraction | StringSelectMenuInteraction, requestedPage: number, notice?: string) {
+  const ownerId = interaction.user.id;
+  const badges = listBadges.all(interaction.guildId!, ownerId) as Array<{
+    id: number; name: string; emoji_id: string; badge_slot: number | null;
+  }>;
+  const equipped = badges.filter(badge => badge.badge_slot !== null);
+  const pages = Math.ceil(badges.length / badgePageSize);
+  const page = Math.max(0, Math.min(Math.floor(requestedPage) || 0, pages - 1));
+  const names = equipped.sort((a, b) => a.badge_slot! - b.badge_slot!)
+    .map(badge => [itemIcon(badge.emoji_id, interaction), badge.name].filter(Boolean).join(" "));
+  const status = names.length ? `Equipped (${names.length}/3)\n${names.join(" · ")}` : "No badges equipped.";
+  const container = economyMessage("Level card badges", notice ? `${notice}\n\n${status}` : status);
+  if (!badges.length) return container.addTextDisplayComponents(new TextDisplayBuilder().setContent("Your inventory has no badges."));
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(`economy:badges:${ownerId}:${page}`)
+    .setPlaceholder("Choose a badge to equip or unequip")
+    .addOptions(badges.slice(page * badgePageSize, (page + 1) * badgePageSize).map(badge => {
+      const emoji = itemIcon(badge.emoji_id, interaction) ? itemSelectEmoji(badge.emoji_id) : undefined;
+      return {
+        label: badge.name.slice(0, 100),
+        value: `${badge.badge_slot === null ? "equip" : "unequip"}:${badge.id}`,
+        description: badge.badge_slot === null ? "Equip badge" : "Equipped - select to remove",
+        ...(emoji ? { emoji } : {})
+      };
+    }));
+  container.addActionRowComponents(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu));
+  if (pages > 1) {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(`Page ${page + 1} of ${pages}`))
+      .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(`economy:badges:${ownerId}:${page - 1}`).setLabel("Previous").setStyle(ButtonStyle.Secondary).setDisabled(page === 0),
+        new ButtonBuilder().setCustomId(`economy:badges:${ownerId}:${page + 1}`).setLabel("Next").setStyle(ButtonStyle.Secondary).setDisabled(page === pages - 1)
+      ));
+  }
+  return container;
+}
+
+async function handleBadgePicker(interaction: ButtonInteraction | StringSelectMenuInteraction, guildId: string) {
+  const [, , ownerId, rawPage] = interaction.customId.split(":");
+  if (ownerId !== interaction.user.id) {
+    await replyV2(interaction, "Level card badges", "Open your own inventory to manage badges.", true);
+    return;
+  }
+  let notice: string | undefined;
+  if (interaction.isStringSelectMenu()) {
+    const [action, rawItemId] = (interaction.values[0] ?? "").split(":");
+    const itemId = Number(rawItemId);
+    if (Number.isSafeInteger(itemId) && itemId > 0) {
+      if (action === "equip") {
+        const equipped = equipBadge.get(guildId, ownerId, itemId);
+        if (equipped?.badge_slot === null) notice = "Unequip a badge to free a slot.";
+      } else if (action === "unequip") {
+        unequipBadge.run(guildId, ownerId, itemId);
+      }
+    }
+  }
+  await interaction.update({ components: [badgePicker(interaction, Number(rawPage), notice)], allowedMentions: { parse: [] } });
+}
+
 export async function handleEconomyCommand(interaction: EconomyInteraction) {
   if (!interaction.guildId || !interaction.guild) return false;
+  if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith("economy:badges:")) {
+    await handleBadgePicker(interaction, interaction.guildId);
+    return true;
+  }
   if (interaction.isButton()) {
     if (!interaction.customId.startsWith("economy:shop-page:")) return false;
     const [, , ownerId, rawPage] = interaction.customId.split(":");
@@ -554,7 +716,8 @@ export async function handleEconomyCommand(interaction: EconomyInteraction) {
     const item = db.prepare("SELECT * FROM economy_shop_items WHERE guild_id=? AND id=? AND listed=1 AND (expires_at IS NULL OR expires_at>?)").get(guildId, id, new Date().toISOString()) as ShopItem | undefined;
     if (!item || (!item.unlimited_stock && item.stock < 1)) return void await replyV2(interaction, "Item unavailable", "That item is unavailable.", true);
     const member = interaction.member as GuildMember;
-    if (!meetsShopRequirements(item, "buy", guildId, interaction.user.id, member)) return void await replyV2(interaction, "Requirements not met", "You do not meet this item's role or item requirements.", true);
+    const requirementFailure = shopRequirementFailure(item, "buy", guildId, interaction.user.id, member);
+    if (requirementFailure) return void await replyV2(interaction, "Requirements not met", requirementFailure, true);
     const groups = priceGroups(pricesFor(item.id));
     if (!groups.length) return void await replyV2(interaction, "Item unavailable", "That item has no available price.", true);
     if (groups.length === 1) {
@@ -583,17 +746,30 @@ export async function handleEconomyCommand(interaction: EconomyInteraction) {
       .addActionRowComponents(row);
     await interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   } else if (name === "inventory") {
-    const items = db.prepare(`SELECT s.id,s.name,s.description,s.emoji_id,i.quantity FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id WHERE i.guild_id=? AND i.user_id=? AND i.quantity>0 ORDER BY s.name`).all(guildId, interaction.user.id) as Array<{ id: number; name: string; description: string; emoji_id: string | null; quantity: number }>;
+    const items = db.prepare(`SELECT s.name,s.description,s.emoji_id,s.is_badge,i.quantity
+      FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id AND s.guild_id=i.guild_id
+      WHERE i.guild_id=? AND i.user_id=? AND i.quantity>0 ORDER BY s.name`).all(guildId, interaction.user.id) as Array<{
+      name: string; description: string; emoji_id: string | null; is_badge: number; quantity: number;
+    }>;
     const inventoryName = label(sharedConfig, "inventoryName", "Your inventory");
-    await replyV2(interaction, inventoryName, items.length ? items.map(item => `**${item.quantity} - ${itemIcon(item.emoji_id, interaction)} ${item.name}**\n${item.description || "No description"}`.replace("-  ", "- ")).join("\n\n") : `${inventoryName} is empty.`, true);
+    const body = items.length ? items.map(item => `**${item.quantity} - ${itemIcon(item.emoji_id, interaction)} ${item.name}**\n${item.description || "No description"}`.replace("-  ", "- ")).join("\n\n").slice(0, 4000) : `${inventoryName} is empty.`;
+    const container = economyMessage(inventoryName, body);
+    if (items.some(item => item.is_badge)) {
+      container.addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(`economy:badges:${interaction.user.id}:0`).setLabel("Manage badges").setStyle(ButtonStyle.Secondary)
+      ));
+    }
+    await interaction.reply({ components: [container], flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
   } else if (name === "use") {
     const id = submittedItem;
     if (!id) return void await replyV2(interaction, "Item required", "Choose an item from your inventory.", true);
     if (shopPremiumPauses(guildId).has(id)) return void await replyV2(interaction, "Item paused", "This item requires Server Premium.", true);
-    const item = db.prepare(`SELECT s.* FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id WHERE i.guild_id=? AND i.user_id=? AND i.item_id=? AND i.quantity>0 AND s.usable=1`).get(guildId, interaction.user.id, id) as ShopItem | undefined;
+    const item = db.prepare(`SELECT s.* FROM economy_inventory i JOIN economy_shop_items s ON s.id=i.item_id
+      WHERE i.guild_id=? AND i.user_id=? AND i.item_id=? AND i.quantity>0 AND s.usable=1 AND s.is_badge=0`).get(guildId, interaction.user.id, id) as ShopItem | undefined;
     if (!item) return void await replyV2(interaction, "Item unavailable", "You do not have a usable copy of that item.", true);
     const member = interaction.member as GuildMember;
-    if (!meetsShopRequirements(item, "use", guildId, interaction.user.id, member)) return void await replyV2(interaction, "Requirements not met", "You do not meet this item's role or item requirements.", true);
+    const requirementFailure = shopRequirementFailure(item, "use", guildId, interaction.user.id, member);
+    if (requirementFailure) return void await replyV2(interaction, "Requirements not met", requirementFailure, true);
     const actions = JSON.parse(item.actions_json || "[]") as Array<{ type?: string; value?: string; event?: string }>;
     for (const action of actions.filter(a => !a.event || a.event === "use" || a.event === "both")) {
       if (action.type === "role" && action.value) await member.roles.add(action.value).catch(console.error);

@@ -90,4 +90,4 @@ Before enabling live checkout, test sandbox approval, retry after a failed retur
 
 ### Automatic log webhooks
 
-Moderation and economy logs automatically use a bot-owned webhook in each configured log channel. Names and avatars are fixed: Crazyland Moderation uses the supplied green Modlogs image, and Crazyland Economy uses the bot avatar. Moderation log embeds use #77F45F. The bot needs View Channel and Manage Webhooks in the log channel. Saving log-channel settings creates or reuses the webhook and reports setup failures. If delivery later fails, the bot attempts to post the log itself and records the failure in the console.
+Moderation and economy logs automatically use a bot-owned webhook in each configured log channel. Crazyland Moderation and Crazyland Economy both use the `logcogs.png` avatar. Moderation log embeds use #77F45F. The bot needs View Channel and Manage Webhooks in the log channel. Saving log-channel settings creates or reuses the webhook and reports setup failures. If delivery later fails, the bot attempts to post the log itself and records the failure in the console.

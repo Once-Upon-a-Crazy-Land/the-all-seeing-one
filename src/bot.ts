@@ -6,7 +6,7 @@ import { db, ensureDefaultSystem, levelFromXp, systemModuleEnabled, xpForLevel }
 import { renderLevelCard } from "./level-card.js";
 import { sendMemberCard } from "./welcome.js";
 import { assignAutoRoles, startAutoRoleExpiry } from "./auto-roles.js";
-import { economyCommands, handleEconomyCommand, rewardEconomyMessage } from "./economy.js";
+import { awardEconomyLevelRewards, economyCommands, equippedBadgeIcons, handleEconomyCommand, rewardEconomyMessage } from "./economy.js";
 
 import { moderationCommands, handleModerationCommand, handleModerationContextCommand, handleHoneypotMessage, handleDiscordTimeout } from "./moderation.js";
 import { handleAutoModAction } from "./automod.js";
@@ -23,6 +23,7 @@ bot.on(Events.AutoModerationActionExecution, execution => {
 });
 
 const memberRow = db.prepare("SELECT xp, level, last_xp_at FROM system_progress WHERE system_id = ? AND user_id = ?");
+const activeLevelingSystem = db.prepare("SELECT 1 FROM leveling_systems WHERE id=? AND guild_id=? AND enabled=1");
 const addXp = db.prepare(`
   INSERT INTO system_progress (system_id, user_id, username, xp, level, last_xp_at) VALUES (?, ?, ?, ?, ?, ?)
   ON CONFLICT(system_id, user_id) DO UPDATE SET username = excluded.username, xp = excluded.xp, level = excluded.level, last_xp_at = excluded.last_xp_at
@@ -30,6 +31,62 @@ const addXp = db.prepare(`
 const recordXpEvent = db.prepare("INSERT INTO xp_events (system_id, user_id, xp, earned_at) VALUES (?, ?, ?, ?)");
 const xpChannelRules = db.prepare("SELECT channel_id, mode FROM system_channels WHERE system_id = ?");
 const xpRoleRules = db.prepare("SELECT role_id, mode FROM system_role_filters WHERE system_id = ?");
+const earnedRewards = db.prepare("SELECT level, role_id, replace_previous FROM system_roles WHERE system_id = ? AND level <= ? ORDER BY level");
+const otherEarnedRewards = db.prepare(`
+  SELECT DISTINCT reward.role_id
+  FROM system_progress progress
+  JOIN leveling_systems system ON system.id = progress.system_id
+  JOIN system_roles reward ON reward.system_id = system.id AND reward.level <= progress.level
+  WHERE system.guild_id = ? AND progress.user_id = ? AND system.id != ?
+    AND NOT EXISTS (
+      SELECT 1 FROM system_roles replacement
+      WHERE replacement.system_id = system.id AND replacement.replace_previous = 1
+        AND replacement.level > reward.level AND replacement.level <= progress.level
+    )
+`);
+const pendingRewardUpdates = new Map<string, Promise<unknown>>();
+
+async function updateRewardRoles(member: import("discord.js").GuildMember, systemId: number, level: number) {
+  const { guild } = member;
+  const key = `${guild.id}:${member.id}`;
+  const update = (pendingRewardUpdates.get(key) ?? Promise.resolve()).then(async () => {
+    const awardedRoles: Array<{ id: string; name: string }> = [];
+    if (!guild.members.me?.permissions.has(PermissionFlagsBits.ManageRoles)) return awardedRoles;
+
+    const rewards = earnedRewards.all(systemId, level) as Array<{ level: number; role_id: string; replace_previous: number }>;
+    const replacement = rewards.filter(reward => reward.replace_previous === 1).at(-1);
+    const retained = new Set(rewards.filter(reward => !replacement || reward.level >= replacement.level).map(reward => reward.role_id));
+    const currentMember = replacement ? await guild.members.fetch({ user: member.id, force: true }) : member;
+    for (const roleId of retained) {
+      const role = guild.roles.cache.get(roleId);
+      if (role?.editable && !currentMember.roles.cache.has(roleId)) {
+        const awarded = await currentMember.roles.add(role).then(() => true).catch(error => { console.error(error); return false; });
+        if (awarded) awardedRoles.push({ id: roleId, name: role.name });
+      }
+    }
+
+    if (!replacement || !(currentMember.roles.cache.has(replacement.role_id) || awardedRoles.some(role => role.id === replacement.role_id))) return awardedRoles;
+    for (const reward of otherEarnedRewards.all(guild.id, member.id, systemId) as Array<{ role_id: string }>) {
+      retained.add(reward.role_id);
+    }
+    const superseded = new Set(rewards.filter(reward => reward.level < replacement.level).map(reward => reward.role_id));
+    for (const roleId of superseded) {
+      const role = currentMember.roles.cache.get(roleId);
+      if (role?.editable && !retained.has(roleId)) {
+        await currentMember.roles.remove(role).catch(console.error);
+      }
+    }
+    return awardedRoles;
+  });
+
+  const result = update.catch(error => { console.error(error); return []; });
+  pendingRewardUpdates.set(key, result);
+  try {
+    return await result;
+  } finally {
+    if (pendingRewardUpdates.get(key) === result) pendingRewardUpdates.delete(key);
+  }
+}
 
 type ContentFilter = "any" | "text" | "image" | "video" | "link" | "file" | "embed" | "sound" | "poll" | "sticker" | "forward" | "word";
 type LevelingSystem = { id: number; name: string; enabled: number; min_xp: number; max_xp: number; min_xp_values: string; max_xp_values: string; specific_words: string; cooldown_seconds: number; content_filter: string; announce_destination: "none" | "current" | "dm" | "channel"; announce_channel_id: string | null; announce_message: string };
@@ -50,8 +107,35 @@ bot.on(Events.MessageCreate, async message => {
   if (!systemModuleEnabled(message.guild.id, "levels")) return;
   ensureDefaultSystem(message.guild.id);
   const systems = db.prepare("SELECT * FROM leveling_systems WHERE guild_id = ? AND enabled = 1").all(message.guild.id) as LevelingSystem[];
-  for (const settings of systems) if (systemAvailable(message.guild.id, "leveling", settings.id)) await processSystem(settings, message);
+  for (const settings of systems) {
+    if (!systemAvailable(message.guild.id, "leveling", settings.id)) continue;
+    await processSystem(settings, message).catch(error => console.error("Leveling failed", message.guildId, settings.id, error));
+  }
 });
+
+function recordMessageXp(settings: LevelingSystem, guildId: string, userId: string, username: string, gained: number, now: number) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const current = memberRow.get(settings.id, userId) as { xp: number; level: number; last_xp_at: number } | undefined;
+    if ((current && now - current.last_xp_at < settings.cooldown_seconds * 1000)
+      || !systemModuleEnabled(guildId, "levels") || !activeLevelingSystem.get(settings.id, guildId)) {
+      db.exec("COMMIT");
+      return;
+    }
+
+    const xp = (current?.xp ?? 0) + gained;
+    const previousLevel = current?.level ?? 0;
+    const level = levelFromXp(xp);
+    addXp.run(settings.id, userId, username, xp, level, now);
+    recordXpEvent.run(settings.id, userId, gained, now);
+    if (level > previousLevel) awardEconomyLevelRewards(guildId, settings.id, previousLevel, level, userId, username, now);
+    db.exec("COMMIT");
+    return { xp, level, previousLevel };
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
 
 async function processSystem(settings: LevelingSystem, message: import("discord.js").Message) {
   if (message.author.bot || message.webhookId) return;
@@ -96,31 +180,14 @@ async function processSystem(settings: LevelingSystem, message: import("discord.
   const matchedIndex = selectedFilters.findIndex(filter => matchesFilter[filter]);
   if (matchedIndex < 0) return;
 
-  const now = Date.now();
-  const current = memberRow.get(settings.id, message.author.id) as { xp: number; level: number; last_xp_at: number } | undefined;
-  if (current && now - current.last_xp_at < settings.cooldown_seconds * 1000) return;
   const { minimum, maximum } = xpRange(settings, matchedIndex);
   if (!maximum) return;
   const gained = Math.floor(Math.random() * (maximum - minimum + 1)) + minimum;
-  const xp = (current?.xp ?? 0) + gained;
-  const previousLevel = current?.level ?? 0;
-  const level = levelFromXp(xp);
-  addXp.run(settings.id, message.author.id, message.author.username, xp, level, now);
-  recordXpEvent.run(settings.id, message.author.id, gained, now);
-  if (level <= previousLevel || !message.member) return;
+  const progress = recordMessageXp(settings, guild.id, message.author.id, message.author.username, gained, Date.now());
+  if (!progress || progress.level <= progress.previousLevel || !message.member) return;
+  const { xp, level } = progress;
 
-  const rewards = db.prepare("SELECT role_id FROM system_roles WHERE system_id = ? AND level <= ? ORDER BY level").all(settings.id, level) as { role_id: string }[];
-  const awardedRoles: Array<{ id: string; name: string }> = [];
-  const me = guild.members.me;
-  if (me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
-    for (const reward of rewards) {
-      const role = guild.roles.cache.get(reward.role_id);
-      if (role && role.position < me.roles.highest.position && !message.member.roles.cache.has(role.id)) {
-        const awarded = await message.member.roles.add(role).then(() => true).catch(error => { console.error(error); return false; });
-        if (awarded) awardedRoles.push({ id: role.id, name: role.name });
-      }
-    }
-  }
+  const awardedRoles = await updateRewardRoles(message.member, settings.id, level);
 
   const nextLevelXp = xpForLevel(level + 1);
   const variables: Record<string, string> = {
@@ -232,6 +299,7 @@ async function showLevel(interaction: ChatInputCommandInteraction | UserContextM
     nameplatePalette: nameplate?.palette,
     accentColor: profileUser.accentColor,
     bannerUrl: profileUser.bannerURL({ extension: "png", size: 512 }),
+    badgeIcons: equippedBadgeIcons(interaction.guild.id, user.id),
     systemName: system.name,
     level,
     rank,

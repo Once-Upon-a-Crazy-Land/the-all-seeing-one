@@ -8,7 +8,7 @@ import helmet from "helmet";
 import { ChannelType, ContainerBuilder, MessageFlags, PermissionFlagsBits, SeparatorBuilder, TextDisplayBuilder } from "discord.js";
 import { bot } from "./bot.js";
 import { config } from "./config.js";
-import { db, ensureDefaultEconomySystem, ensureDefaultSystem, setSystemModuleEnabled, settingsFor, xpForLevel } from "./db.js";
+import { db, ensureDefaultEconomySystem, ensureDefaultSystem, setSystemModuleEnabled, settingsFor, systemModuleEnabled, xpForLevel } from "./db.js";
 import "./types.js";
 import { feedbackStore } from "./feedback.js";
 import {
@@ -20,7 +20,7 @@ import { moderationSettings, moderationCases, validateWarningRules } from "./mod
 import { autoModError, deleteAutoModRule, listAutoModRules, writeAutoModRule } from "./automod.js";
 import { composeEmbed, composeV2Container, EmbedInputError, updateV2Text } from "./embed-composer.js";
 import { canSendWelcome, isWelcomeChannel, renderGuildMemberCard, setMemberCardChannel, memberCardChannelId } from "./welcome.js";
-import { renderMemberCard } from "./level-card.js";
+import { badgeIconSource, renderMemberCard } from "./level-card.js";
 import { canSetAutoRole, listAutoRoles, maxAutoRoleHours, saveAutoRole } from "./auto-roles.js";
 import { creatorPlatformColorDefaults, deleteCreatorAlert, listCreatorAlerts, listCreatorPlatformAvatars, listCreatorPlatformColors, previewCreatorAlert, saveCreatorAlert, saveCreatorPlatformAvatar, saveCreatorPlatformColor, startCreatorAlerts } from "./creator-alerts.js";
 
@@ -157,7 +157,7 @@ app.get("/api/me", requireUser, (req, res) => res.json({ id: req.session!.user!.
 
 app.get("/api/guilds", requireUser, async (req, res) => {
   if (localGuilds.size) return res.json([...localGuilds.values()].map(guild => ({
-    id: guild.id, name: guild.name, icon: guild.icon, installed: true, ...serverPremiumIndicators(guild.id)
+    id: guild.id, name: guild.name, icon: guild.icon, previewIcon: guild.iconURL?.(), installed: true, ...serverPremiumIndicators(guild.id)
   })));
   const user = req.session!.user!;
   const guilds = await userGuilds(user.id, user.accessToken);
@@ -233,6 +233,7 @@ app.get(creatorAlertsPath, requireUser, canManage, (req, res) => {
     channels, alerts: listCreatorAlerts(guild.id), platformAvatars: listCreatorPlatformAvatars(guild.id),
     platformColors: listCreatorPlatformColors(guild.id), platformColorDefaults: creatorPlatformColorDefaults,
     limit: premiumStatus(guild.id).creatorAlertLimit,
+    customWebhookAvatars: premiumStatus(guild.id).active,
     preview: localGuilds.has(guild.id)
   });
 });
@@ -682,7 +683,7 @@ app.get("/api/guilds/:guildId/settings", requireUser, canManage, (req, res) => {
   const detailedSystems = systems.map(system => ({
     ...system,
     content_type: system.content_filter || system.content_type,
-    rewards: db.prepare("SELECT level, role_id FROM system_roles WHERE system_id = ? ORDER BY level").all(system.id),
+    rewards: db.prepare("SELECT level, role_id, replace_previous FROM system_roles WHERE system_id = ? ORDER BY level").all(system.id),
     channelRules: db.prepare("SELECT channel_id, mode FROM system_channels WHERE system_id = ?").all(system.id),
     roleRules: db.prepare("SELECT role_id, mode FROM system_role_filters WHERE system_id = ?").all(system.id)
   }));
@@ -707,7 +708,72 @@ app.get("/api/guilds/:guildId/settings", requireUser, canManage, (req, res) => {
     prices: db.prepare(`SELECT p.id,p.system_id AS systemId,p.amount,p.join_operator AS operator,s.name,s.currency_symbol AS currencySymbol,s.enabled AS systemEnabled,s.deleted AS systemDeleted
       FROM economy_shop_prices p JOIN economy_systems s ON s.id=p.system_id WHERE p.item_id=? ORDER BY p.id`).all(item.id)
   }));
-  res.json({ modules: { levels: !!guildSettings.levels_module_enabled, economy: !!guildSettings.economy_module_enabled }, moderationEnabled: !!moderationSettings(guild.id).enabled, premium, systems: detailedSystems, economySystems: economySystems.map(system => ({ ...system, config: { ...economyTransactionDefaults, ...JSON.parse(system.config_json || "{}") } })), economySharedNames, channels, ruleChannels, roles, emojis, economy, shopItems, memberCount: guild.memberCount });
+  const economyLevelRewards = db.prepare(`
+    SELECT r.id, r.economy_system_id AS systemId, r.level, r.item_id AS itemId, r.amount,
+      r.source_leveling_system_id AS levelingSystemId
+    FROM economy_level_rewards r JOIN economy_systems s ON s.id=r.economy_system_id
+    WHERE s.guild_id=? AND s.deleted=0
+    ORDER BY r.level, r.id
+  `).all(guild.id);
+  res.json({ modules: { levels: !!guildSettings.levels_module_enabled, economy: !!guildSettings.economy_module_enabled }, moderationEnabled: !!moderationSettings(guild.id).enabled, premium, systems: detailedSystems, economySystems: economySystems.map(system => ({ ...system, config: { ...economyTransactionDefaults, ...JSON.parse(system.config_json || "{}") } })), economySharedNames, economyLevelRewards, channels, ruleChannels, roles, emojis, economy, shopItems, memberCount: guild.memberCount });
+});
+
+const levelRewardsPath = "/api/guilds/:guildId/economy/systems/:systemId/level-rewards";
+
+function canManageLevelRewards(req: Request, res: Response, next: NextFunction) {
+  const guildId = String(req.params.guildId);
+  if (!systemModuleEnabled(guildId, "levels")) return res.status(409).json({ error: "Enable Levels to manage rewards." });
+  const system = db.prepare("SELECT 1 FROM economy_systems WHERE id=? AND guild_id=? AND deleted=0").get(Number(req.params.systemId), guildId);
+  if (!system) return res.status(404).json({ error: "Economy system not found." });
+  next();
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function saveEconomyLevelReward(req: Request, res: Response) {
+  const guildId = String(req.params.guildId);
+  const systemId = Number(req.params.systemId);
+  const body = req.body ?? {};
+  const { level, itemId, amount } = body;
+  if (!positiveInteger(level) || !positiveInteger(amount)) return res.status(400).json({ error: "Enter a positive whole number for the level and amount." });
+  if (itemId !== null && (!positiveInteger(itemId) || !db.prepare("SELECT 1 FROM economy_shop_items WHERE id=? AND guild_id=? AND inventory_item=1").get(itemId, guildId))) {
+    return res.status(400).json({ error: "Choose an inventory item on this server." });
+  }
+
+  const id = req.params.rewardId === undefined ? null : Number(req.params.rewardId);
+  const existing = id === null ? undefined : db.prepare(`SELECT source_leveling_system_id AS levelingSystemId
+    FROM economy_level_rewards WHERE id=? AND economy_system_id=?`).get(id, systemId);
+  if (id !== null && !existing) return res.status(404).json({ error: "Reward not found." });
+  const levelingSystemId = body.levelingSystemId === undefined ? existing?.levelingSystemId ?? null : body.levelingSystemId;
+  if (levelingSystemId !== null && levelingSystemId !== existing?.levelingSystemId
+    && (!positiveInteger(levelingSystemId)
+      || !db.prepare("SELECT 1 FROM leveling_systems WHERE id=? AND guild_id=?").get(levelingSystemId, guildId))) {
+    return res.status(400).json({ error: "Choose a leveling system on this server." });
+  }
+
+  const reward = { systemId, level, itemId, amount, levelingSystemId };
+  if (id === null) {
+    const result = db.prepare(`INSERT INTO economy_level_rewards
+      (economy_system_id,level,item_id,amount,source_leveling_system_id) VALUES (?,?,?,?,?)`)
+      .run(systemId, level, itemId, amount, levelingSystemId);
+    return res.status(201).json({ id: Number(result.lastInsertRowid), ...reward });
+  }
+
+  const result = db.prepare(`UPDATE economy_level_rewards SET level=?,item_id=?,amount=?,source_leveling_system_id=?
+    WHERE id=? AND economy_system_id=?`).run(level, itemId, amount, levelingSystemId, id, systemId);
+  if (!result.changes) return res.status(404).json({ error: "Reward not found." });
+  res.json({ id, ...reward });
+}
+
+app.post(levelRewardsPath, requireUser, canManage, canManageLevelRewards, saveEconomyLevelReward);
+app.put(`${levelRewardsPath}/:rewardId`, requireUser, canManage, canManageLevelRewards, saveEconomyLevelReward);
+app.delete(`${levelRewardsPath}/:rewardId`, requireUser, canManage, canManageLevelRewards, (req, res) => {
+  const result = db.prepare("DELETE FROM economy_level_rewards WHERE id=? AND economy_system_id=?")
+    .run(Number(req.params.rewardId), Number(req.params.systemId));
+  if (!result.changes) return res.status(404).json({ error: "Reward not found." });
+  res.status(204).end();
 });
 
 app.put("/api/guilds/:guildId/economy", requireUser, canManage, async (req, res) => {
@@ -745,6 +811,49 @@ app.put("/api/guilds/:guildId/economy", requireUser, canManage, async (req, res)
   res.json({ systemId, currencySymbol, startingBalance, maxCashBalance, maxBankBalance, moneyAuditChannelId, config: JSON.parse(economyConfig) });
 });
 
+function shopItemIcon(guild: import("discord.js").Guild, emoji: string, badge: boolean) {
+  const allowedApplicationEmojis = ["1553368966850813963", "1553368950082113536"];
+  if (guild.emojis.cache.has(emoji) || allowedApplicationEmojis.includes(emoji)) return emoji;
+  const keycap = /^[0-9#*]\uFE0F?\u20E3$/u.test(emoji);
+  if (badge) return (isSingleUnicodeEmoji(emoji) || keycap) && badgeIconSource(emoji) ? emoji : null;
+  return isSingleUnicodeEmoji(emoji) ? emoji : null;
+}
+
+function shopRequirementError(requirements: unknown[], guild: import("discord.js").Guild) {
+  for (const requirement of requirements) {
+    if (!requirement || typeof requirement !== "object") return "Choose a valid requirement";
+    const { type, event, level, roleId, itemId, value } = requirement as Record<string, unknown>;
+    if (type === "level") {
+      if (event !== undefined && event !== "buy") return "Level requirements apply to purchases";
+      if (!positiveInteger(level)) return "Enter a positive whole number for the minimum level";
+      continue;
+    }
+    if ((type !== "role" && type !== "item") || (event !== undefined && event !== "buy" && event !== "use" && event !== "both")) {
+      return "Choose a valid requirement";
+    }
+    if (type === "role" && !guild.roles.cache.has(String(roleId || value || ""))) return "Choose a role for each role requirement";
+    if (type === "item" && !db.prepare("SELECT id FROM economy_shop_items WHERE id=? AND guild_id=?").get(Number(itemId || value || 0), guild.id)) {
+      return "Choose a created item for each item requirement";
+    }
+  }
+}
+
+type ShopPriceSystem = { id: number; name: string; enabled: number; deleted: number };
+
+function shopListingError(prices: ReadonlyArray<{ systemId: number }>, systems: ShopPriceSystem[]) {
+  for (const { systemId } of prices) {
+    const system = systems.find(entry => entry.id === systemId);
+    if (!system) return { error: "Choose an economy system in Prices before listing this item." };
+    if (system.deleted) return { error: `Replace the deleted economy system '${system.name}' in Prices before listing this item.` };
+    if (!system.enabled) {
+      return {
+        error: `Enable '${system.name}' in Economy system settings before listing this item, or turn off Listed in shop.`,
+        action: { type: "economy-system-settings", systemId }
+      };
+    }
+  }
+}
+
 app.post("/api/guilds/:guildId/economy/shop-items", requireUser, canManage, (req, res) => {
   const guildId = String(req.params.guildId), guild = bot.guilds.cache.get(guildId)!, body = req.body || {};
   const { shopItemLimit: itemLimit, shopBuilderLimit: builderLimit } = premiumStatus(guildId);
@@ -753,25 +862,42 @@ app.post("/api/guilds/:guildId/economy/shop-items", requireUser, canManage, (req
   const requirements = Array.isArray(body.requirements) ? body.requirements : [];
   const actions = Array.isArray(body.actions) ? body.actions : [];
   if (requirements.length > builderLimit || actions.length > builderLimit) return res.status(403).json({ error: `This server can have up to ${builderLimit} requirements and ${builderLimit} actions per item.` });
-  for (const requirement of requirements) {
-    if (!requirement || !["role", "item"].includes(requirement.type) || ![undefined, "buy", "use", "both"].includes(requirement.event)) return res.status(400).json({ error: "Choose a valid requirement" });
-    if (requirement.type === "role" && !guild.roles.cache.has(String(requirement.roleId || requirement.value || ""))) return res.status(400).json({ error: "Choose a role for each role requirement" });
-    if (requirement.type === "item" && !db.prepare("SELECT id FROM economy_shop_items WHERE id=? AND guild_id=?").get(Number(requirement.itemId || requirement.value || 0), guildId)) return res.status(400).json({ error: "Choose a created item for each item requirement" });
-  }
+  const requirementError = shopRequirementError(requirements, guild);
+  if (requirementError) return res.status(400).json({ error: requirementError });
   const name = String(body.name || "").trim().slice(0, 100);
   if (name.length < 3) return res.status(400).json({ error: "Item name must be at least 3 characters" });
   const price = Math.max(0, Math.min(9_000_000_000_000_000, Math.floor(Number(body.price) || 0)));
-  const allowedApplicationEmojis = new Set(["1553368966850813963", "1553368950082113536"]);
-  const submittedEmoji = String(body.emojiId || "");
-  const emojiId = guild.emojis.cache.has(submittedEmoji) || allowedApplicationEmojis.has(submittedEmoji) || isSingleUnicodeEmoji(submittedEmoji) ? submittedEmoji : null;
-  const result = db.prepare(`INSERT INTO economy_shop_items (guild_id,name,price,category,description,emoji_id,unlimited_stock,stock,listed,inventory_item,usable,sellable,expires_at,requirements_json,actions_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(guildId, name, price, String(body.category || "").slice(0, 50), String(body.description || "").slice(0, 1000), emojiId, body.unlimitedStock ? 1 : 0, Math.max(0, Math.floor(Number(body.stock) || 0)), body.listed ? 1 : 0, body.inventoryItem ? 1 : 0, body.usable ? 1 : 0, body.sellable ? 1 : 0, body.expiresAt ? String(body.expiresAt) : null, JSON.stringify(requirements), JSON.stringify(actions));
-  const itemId = Number(result.lastInsertRowid);
-  const validSystems = new Set((db.prepare("SELECT id FROM economy_systems WHERE guild_id=? AND deleted=0").all(guildId) as Array<{ id: number }>).map(system => system.id));
+  const badge = body.isBadge === true;
+  const emojiId = shopItemIcon(guild, String(body.emojiId || ""), badge);
+  if (badge && !emojiId) return res.status(400).json({ error: "Choose an emoji with artwork for this badge" });
+  const fallbackSystemId = ensureDefaultEconomySystem(guildId);
+  const systems = db.prepare("SELECT id,name,enabled,deleted FROM economy_systems WHERE guild_id=? AND deleted=0").all(guildId) as ShopPriceSystem[];
+  const validSystems = new Set(systems.map(system => system.id));
   const submittedPrices = Array.isArray(body.prices) ? body.prices : [];
   const prices = submittedPrices.map((entry: any, index: number) => ({ systemId: Number(entry.systemId), amount: Math.max(0, Math.min(9_000_000_000_000_000, Math.floor(Number(entry.amount) || 0))), operator: index > 0 && String(entry.operator).toLowerCase() === "and" ? "and" : "or" })).filter((entry: any) => validSystems.has(entry.systemId)).slice(0, 20) as Array<{ systemId: number; amount: number; operator: "and" | "or" }>;
   if (new Set(prices.map(entry => entry.systemId)).size !== prices.length) return res.status(400).json({ error: "An economy system cannot be used more than once in the same price" });
-  const fallbackSystemId = ensureDefaultEconomySystem(guildId);
-  for (const entry of prices.length ? prices : [{ systemId: fallbackSystemId, amount: price, operator: "or" }]) db.prepare("INSERT INTO economy_shop_prices (item_id,system_id,amount,join_operator) VALUES (?,?,?,?)").run(itemId, entry.systemId, entry.amount, entry.operator);
+  if (!prices.length) prices.push({ systemId: fallbackSystemId, amount: price, operator: "or" });
+  const listed = Boolean(body.listed);
+  const listingError = listed ? shopListingError(prices, systems) : undefined;
+  if (listingError) return res.status(400).json(listingError);
+  let itemId: number;
+  db.exec("BEGIN");
+  try {
+    const result = db.prepare(`INSERT INTO economy_shop_items
+      (guild_id,name,price,category,description,emoji_id,unlimited_stock,stock,listed,inventory_item,is_badge,usable,sellable,expires_at,requirements_json,actions_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      guildId, name, price, String(body.category || "").slice(0, 50), String(body.description || "").slice(0, 1000), emojiId,
+      body.unlimitedStock ? 1 : 0, Math.max(0, Math.floor(Number(body.stock) || 0)), listed ? 1 : 0,
+      badge || body.inventoryItem ? 1 : 0, Number(badge), !badge && body.usable ? 1 : 0, !badge && body.sellable ? 1 : 0,
+      body.expiresAt ? String(body.expiresAt) : null, JSON.stringify(requirements), JSON.stringify(actions)
+    );
+    itemId = Number(result.lastInsertRowid);
+    const insertPrice = db.prepare("INSERT INTO economy_shop_prices (item_id,system_id,amount,join_operator) VALUES (?,?,?,?)");
+    for (const entry of prices) {
+      insertPrice.run(itemId, entry.systemId, entry.amount, entry.operator);
+    }
+    db.exec("COMMIT");
+  } catch (error) { db.exec("ROLLBACK"); throw error; }
   const item = db.prepare("SELECT * FROM economy_shop_items WHERE id=? AND guild_id=?").get(itemId, guildId) as any;
   item.prices = db.prepare(`SELECT p.id,p.system_id AS systemId,p.amount,p.join_operator AS operator,s.name,s.currency_symbol AS currencySymbol,s.enabled AS systemEnabled,s.deleted AS systemDeleted FROM economy_shop_prices p JOIN economy_systems s ON s.id=p.system_id WHERE p.item_id=? ORDER BY p.id`).all(itemId);
   res.status(201).json(item);
@@ -832,19 +958,16 @@ app.post("/api/guilds/:guildId/economy/systems/:systemId/apply-template", requir
 app.put("/api/guilds/:guildId/economy/shop-items/:itemId", requireUser, canManage, (req, res) => {
   const guildId = String(req.params.guildId), itemId = Number(req.params.itemId), guild = bot.guilds.cache.get(guildId)!, body = req.body || {};
   const { shopItemLimit: itemLimit, shopBuilderLimit: builderLimit } = premiumStatus(guildId);
-  const existing = db.prepare("SELECT listed FROM economy_shop_items WHERE id=? AND guild_id=?").get(itemId, guildId);
+  const existing = db.prepare("SELECT listed,is_badge,emoji_id FROM economy_shop_items WHERE id=? AND guild_id=?").get(itemId, guildId);
   if (!existing) return res.status(404).json({ error: "Shop item not found" });
   const requirements = Array.isArray(body.requirements) ? body.requirements : [];
   const actions = Array.isArray(body.actions) ? body.actions : [];
   if (requirements.length > builderLimit || actions.length > builderLimit) return res.status(403).json({ error: `This server can have up to ${builderLimit} requirements and ${builderLimit} actions per item.` });
-  for (const requirement of requirements) {
-    if (!requirement || !["role", "item"].includes(requirement.type) || ![undefined, "buy", "use", "both"].includes(requirement.event)) return res.status(400).json({ error: "Choose a valid requirement" });
-    if (requirement.type === "role" && !guild.roles.cache.has(String(requirement.roleId || requirement.value || ""))) return res.status(400).json({ error: "Choose a role for each role requirement" });
-    if (requirement.type === "item" && !db.prepare("SELECT id FROM economy_shop_items WHERE id=? AND guild_id=?").get(Number(requirement.itemId || requirement.value || 0), guildId)) return res.status(400).json({ error: "Choose a created item for each item requirement" });
-  }
+  const requirementError = shopRequirementError(requirements, guild);
+  if (requirementError) return res.status(400).json({ error: requirementError });
   const name = String(body.name || "").trim().slice(0, 100);
   if (name.length < 3) return res.status(400).json({ error: "Item name must be at least 3 characters" });
-  const systems = db.prepare("SELECT id,enabled FROM economy_systems WHERE guild_id=?").all(guildId) as Array<{ id: number; enabled: number }>;
+  const systems = db.prepare("SELECT id,name,enabled,deleted FROM economy_systems WHERE guild_id=?").all(guildId) as ShopPriceSystem[];
   const validSystems = new Set(systems.map(system => system.id));
   const prices = (Array.isArray(body.prices) ? body.prices : []).map((entry: any, index: number) => ({ systemId: Number(entry.systemId), amount: Math.max(0, Math.min(9_000_000_000_000_000, Math.floor(Number(entry.amount) || 0))), operator: index > 0 && String(entry.operator).toLowerCase() === "and" ? "and" : "or" })).filter((entry: any) => validSystems.has(entry.systemId)).slice(0, 20) as Array<{ systemId: number; amount: number; operator: "and" | "or" }>;
   if (!prices.length) return res.status(400).json({ error: "Add at least one valid price" });
@@ -852,13 +975,25 @@ app.put("/api/guilds/:guildId/economy/shop-items/:itemId", requireUser, canManag
   const listed = !!body.listed;
   const listedCount = (db.prepare("SELECT COUNT(*) AS count FROM economy_shop_items WHERE guild_id=? AND listed=1 AND id<>?").get(guildId, itemId) as { count: number }).count;
   if (listed && !existing.listed && listedCount >= itemLimit) return res.status(403).json({ error: `This server can list up to ${itemLimit} shop items. Unlist another item first.` });
-  if (listed && prices.some(price => !systems.find(system => system.id === price.systemId)?.enabled)) return res.status(400).json({ error: "Enable every connected economy system before listing this item" });
-  const allowedApplicationEmojis = new Set(["1553368966850813963", "1553368950082113536"]);
+  const listingError = listed ? shopListingError(prices, systems) : undefined;
+  if (listingError) return res.status(400).json(listingError);
+  const badge = Boolean(existing.is_badge);
+  if (body.isBadge !== undefined && body.isBadge !== badge) {
+    return res.status(400).json({ error: "Choose the item type when creating the item" });
+  }
   const submittedEmoji = String(body.emojiId || "");
-  const emojiId = guild.emojis.cache.has(submittedEmoji) || allowedApplicationEmojis.has(submittedEmoji) || isSingleUnicodeEmoji(submittedEmoji) ? submittedEmoji : null;
+  const emojiId = badge && submittedEmoji === existing.emoji_id ? submittedEmoji : shopItemIcon(guild, submittedEmoji, badge);
+  if (badge && !emojiId) return res.status(400).json({ error: "Choose an emoji with artwork for this badge" });
   db.exec("BEGIN");
   try {
-    db.prepare(`UPDATE economy_shop_items SET name=?,price=?,category=?,description=?,emoji_id=?,unlimited_stock=?,stock=?,listed=?,inventory_item=?,usable=?,sellable=?,expires_at=?,requirements_json=?,actions_json=?,deactivation_reason=NULL WHERE id=? AND guild_id=?`).run(name, prices[0].amount, String(body.category || "").slice(0, 50), String(body.description || "").slice(0, 1000), emojiId, body.unlimitedStock ? 1 : 0, Math.max(0, Math.floor(Number(body.stock) || 0)), listed ? 1 : 0, body.inventoryItem ? 1 : 0, body.usable ? 1 : 0, body.sellable ? 1 : 0, body.expiresAt ? String(body.expiresAt) : null, JSON.stringify(requirements), JSON.stringify(actions), itemId, guildId);
+    db.prepare(`UPDATE economy_shop_items SET name=?,price=?,category=?,description=?,emoji_id=?,unlimited_stock=?,stock=?,
+      listed=?,inventory_item=?,usable=?,sellable=?,expires_at=?,requirements_json=?,actions_json=?,deactivation_reason=NULL
+      WHERE id=? AND guild_id=?`).run(
+      name, prices[0].amount, String(body.category || "").slice(0, 50), String(body.description || "").slice(0, 1000), emojiId,
+      body.unlimitedStock ? 1 : 0, Math.max(0, Math.floor(Number(body.stock) || 0)), listed ? 1 : 0,
+      badge || body.inventoryItem ? 1 : 0, !badge && body.usable ? 1 : 0, !badge && body.sellable ? 1 : 0,
+      body.expiresAt ? String(body.expiresAt) : null, JSON.stringify(requirements), JSON.stringify(actions), itemId, guildId
+    );
     db.prepare("DELETE FROM economy_shop_prices WHERE item_id=?").run(itemId);
     for (const price of prices) db.prepare("INSERT INTO economy_shop_prices (item_id,system_id,amount,join_operator) VALUES (?,?,?,?)").run(itemId, price.systemId, price.amount, price.operator);
     db.exec("COMMIT");
@@ -909,7 +1044,7 @@ app.post("/api/guilds/:guildId/systems/:systemId/apply-template", requireUser, c
     db.prepare("DELETE FROM system_role_filters WHERE system_id=?").run(targetId);
     db.prepare("INSERT INTO system_role_filters (system_id, role_id, mode) SELECT ?, role_id, mode FROM system_role_filters WHERE system_id=?").run(targetId, sourceId);
     db.prepare("DELETE FROM system_roles WHERE system_id=?").run(targetId);
-    db.prepare("INSERT INTO system_roles (system_id, level, role_id) SELECT ?, level, role_id FROM system_roles WHERE system_id=?").run(targetId, sourceId);
+    db.prepare("INSERT INTO system_roles (system_id, level, role_id, replace_previous) SELECT ?, level, role_id, replace_previous FROM system_roles WHERE system_id=?").run(targetId, sourceId);
     db.exec("COMMIT");
     res.json({ ok: true });
   } catch (error) { db.exec("ROLLBACK"); throw error; }
@@ -944,13 +1079,13 @@ app.put("/api/guilds/:guildId/settings", requireUser, canManage, (req, res) => {
     db.exec("BEGIN");
     try {
     db.prepare("DELETE FROM system_roles WHERE system_id = ?").run(systemId);
-    const insert = db.prepare("INSERT INTO system_roles (system_id, level, role_id) VALUES (?, ?, ?)");
+    const insert = db.prepare("INSERT INTO system_roles (system_id, level, role_id, replace_previous) VALUES (?, ?, ?, ?)");
     const seen = new Set<number>();
     for (const item of items.slice(0, 50)) {
       const level = Math.floor(Number(item.level));
       const roleId = String(item.roleId);
       if (level > 0 && !seen.has(level) && guild.roles.cache.has(roleId)) {
-        insert.run(systemId, level, roleId);
+        insert.run(systemId, level, roleId, item.replacePrevious === true ? 1 : 0);
         seen.add(level);
       }
     }
