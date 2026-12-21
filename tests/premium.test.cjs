@@ -18,7 +18,7 @@ function setup(discord = {}, logger = console){
   requests.push({url,options});
   if (subscriptionError && url.includes('/v1/billing/subscriptions/')) {
    const { status, name, debugId } = subscriptionError;
-   return Response.json({ name, debug_id: debugId }, { status });
+   return Response.json({ name, details: subscriptionError.details, debug_id: debugId }, { status });
   }
   const approvalHost=config.paypal.environment==='live'?'www.paypal.com':'www.sandbox.paypal.com';
   let body=url.endsWith('/token')?{access_token:'token'}:url.endsWith('verify-webhook-signature')?{verification_status:signature}:url.endsWith('/v1/billing/subscriptions')?{id:'I-SUB',links:[{rel:'approve',href:'https://'+approvalHost+'/approve'}]}:{id:'I-SUB',status,plan_id:plan,custom_id:custom,billing_info:{next_billing_time:new Date(Date.now()+86400000).toISOString()}};
@@ -193,4 +193,27 @@ test('shop listings and Premium configurations pause without changing saved sett
   assert.equal(db.prepare("SELECT listed FROM economy_shop_items WHERE id=2001").get().listed, 0);
   assert.equal(db.prepare("SELECT listed FROM economy_shop_items WHERE id=3").get().listed, 0);
  } finally { db.close(); }
+});
+
+test('only repeated invalid IDs retire old unpaid checkouts', async () => {
+ for (const [age, valid, issue, expected] of [
+  [31, 0, 'INVALID_RESOURCE_ID', 'REVIEW_NOT_FOUND'],
+  [1, 0, 'INVALID_RESOURCE_ID', 'APPROVAL_PENDING'],
+  [31, 1, 'INVALID_RESOURCE_ID', 'APPROVAL_PENDING'],
+  [31, 0, 'OTHER', 'APPROVAL_PENDING']
+ ]) {
+  const h = setup({}, {error() {}});
+  try {
+   await h.api.createPremiumSubscription('g','u','https://example.com');
+   h.db.prepare("UPDATE premium_subscriptions SET created_at=datetime('now', ?), valid_until=?").run('-'+age+' days',valid);
+   const status = () => h.db.prepare('SELECT status FROM premium_subscriptions').get().status;
+   h.setSubscriptionError({status:404,name:'RESOURCE_NOT_FOUND',details:[{issue}]});
+   h.api.startPremiumSync();
+   await new Promise(resolve => setImmediate(resolve));
+   assert.equal(status(), 'APPROVAL_PENDING');
+   h.paypalTimers[0]();
+   await new Promise(resolve => setImmediate(resolve));
+   assert.equal(status(), expected);
+  } finally { h.db.close(); }
+ }
 });

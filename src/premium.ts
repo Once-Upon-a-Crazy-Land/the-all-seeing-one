@@ -193,17 +193,18 @@ export function setDiscordPremiumAssignment(userId: string, guildId: string, pre
 }
 
 class PayPalHttpError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string, readonly debugId?: string) {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly debugId?: string, readonly invalidResourceId = false) {
     super(message);
   }
 
   static async fromResponse(message: string, response: Response) {
-    const body = await response.json().catch(() => null) as { name?: unknown; error?: unknown; debug_id?: unknown } | null;
+    const body = await response.json().catch(() => null) as { name?: unknown; error?: unknown; debug_id?: unknown; details?: {issue?: unknown}[] } | null;
     const code = body?.name ?? body?.error;
     const debugId = body?.debug_id ?? response.headers.get("PayPal-Debug-Id");
     return new PayPalHttpError(message, response.status,
       typeof code === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(code) ? code : undefined,
-      typeof debugId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(debugId) ? debugId : undefined);
+      typeof debugId === "string" && /^[A-Za-z0-9_-]{1,80}$/.test(debugId) ? debugId : undefined,
+      body?.details?.[0]?.issue === "INVALID_RESOURCE_ID");
   }
 }
 
@@ -291,21 +292,30 @@ export async function handlePayPalWebhook(headers: Record<string,unknown>,event:
 }
 export function startPremiumSync() {
   startDiscordPremiumSync();
-  let previouslyMissingSubscriptions = new Set<string>();
+  let previouslyMissingSubscriptions = new Map<string, boolean>();
   let running=false;
   const sync=async()=>{
     if(running||!checkoutAvailable())return;
     running=true;
     try {
       const rows=db.prepare("SELECT subscription_id,guild_id FROM premium_subscriptions WHERE approval_url LIKE ? AND status IN ('ACTIVE','APPROVED','SUSPENDED','APPROVAL_PENDING')").all(approvalUrlPattern()) as Array<{subscription_id:string;guild_id:string}>;
-      const missingSubscriptions = new Set<string>();
+      const missingSubscriptions = new Map<string, boolean>();
       for (const row of rows) {
         try {
           await serialized(row.guild_id, () => syncSubscription(row.subscription_id));
         } catch (error) {
           if (error instanceof PayPalHttpError && error.message === "PayPal request failed"
             && error.status === 404 && error.code === "RESOURCE_NOT_FOUND") {
-            missingSubscriptions.add(row.subscription_id);
+            missingSubscriptions.set(row.subscription_id, error.invalidResourceId);
+            if (error.invalidResourceId && previouslyMissingSubscriptions.get(row.subscription_id)) {
+              const reviewed = db.prepare(`
+                UPDATE premium_subscriptions SET status='REVIEW_NOT_FOUND'
+                WHERE subscription_id=? AND guild_id=? AND approval_url LIKE ? AND plan_id=?
+                  AND status='APPROVAL_PENDING' AND valid_until=0
+                  AND datetime(created_at) <= datetime('now', '-30 days')
+              `).run(row.subscription_id, row.guild_id, approvalUrlPattern(), config.paypal.planId);
+              if (reviewed.changes) console.error(`Missing PayPal checkout marked for review for server ${JSON.stringify(row.guild_id)} (${config.paypal.environment})`);
+            }
             if (previouslyMissingSubscriptions.has(row.subscription_id)) continue;
           }
           const reason = error instanceof PayPalHttpError
