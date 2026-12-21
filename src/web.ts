@@ -5,7 +5,7 @@ import path from "node:path";
 import express, { NextFunction, Request, Response } from "express";
 import cookieSession from "cookie-session";
 import helmet from "helmet";
-import { ChannelType, ContainerBuilder, MessageFlags, PermissionFlagsBits, SeparatorBuilder, TextDisplayBuilder } from "discord.js";
+import { ChannelType, ContainerBuilder, MessageFlags, PermissionFlagsBits, TextDisplayBuilder } from "discord.js";
 import { bot } from "./bot.js";
 import { config } from "./config.js";
 import { db, ensureDefaultEconomySystem, ensureDefaultSystem, setSystemModuleEnabled, settingsFor, xpForLevel } from "./db.js";
@@ -645,9 +645,7 @@ app.put("/api/guilds/:guildId/moderation", requireUser, canManage, async (req, r
         try {
           await channel.send({
             components: [new ContainerBuilder().setAccentColor(0xf45f77)
-              .addTextDisplayComponents(new TextDisplayBuilder().setContent("**Honeypot channel**"))
-              .addSeparatorComponents(new SeparatorBuilder())
-              .addTextDisplayComponents(new TextDisplayBuilder().setContent("Do not post here. Posting in this channel will get you banned."))],
+              .addTextDisplayComponents(new TextDisplayBuilder().setContent("## DO NOT SEND MESSAGES HERE\n\nWe use this channel to catch spam bots. Sending a message here triggers **a softban**."))],
             flags: MessageFlags.IsComponentsV2,
             allowedMentions: { parse: [] }
           });

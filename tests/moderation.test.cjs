@@ -26,7 +26,7 @@ test('honeypot validation accepts text and announcement channels and refreshes p
       req: { body: { honeypotChannelId: 'trap' } }, current: { honeypot_channel_id: extra.unchanged ? 'trap' : null }, channelId: 'log',
       ChannelType: discord.ChannelType, PermissionFlagsBits: discord.PermissionFlagsBits,
       ContainerBuilder: discord.ContainerBuilder, TextDisplayBuilder: discord.TextDisplayBuilder,
-      SeparatorBuilder: discord.SeparatorBuilder, MessageFlags: discord.MessageFlags,
+      MessageFlags: discord.MessageFlags,
       guild: {
         id: 'guild',
         channels: { fetch: async (id, options) => {
@@ -60,9 +60,8 @@ test('honeypot validation accepts text and announcement channels and refreshes p
     if (sent.length) {
       assert.equal(sent[0].flags, discord.MessageFlags.IsComponentsV2);
       const container = sent[0].components[0].toJSON();
-      assert.equal(container.components[0].content, '**Honeypot channel**');
-      assert.equal(container.components[1].type, discord.ComponentType.Separator);
-      assert(container.components[2].content.includes('Do not post here.'));
+      assert.equal(container.components.length, 1);
+      assert.equal(container.components[0].content, '## DO NOT SEND MESSAGES HERE\n\nWe use this channel to catch spam bots. Sending a message here triggers **a softban**.');
     }
   }
 });
