@@ -1,3 +1,4 @@
+import { logRoute, externalChannel } from "./log-routes.js";
 import { sendLog } from "./log-webhooks.js";
 import { ApplicationCommandType, ApplicationIntegrationType, AuditLogEvent, ChannelType, ContextMenuCommandBuilder, escapeMarkdown, InteractionContextType, RESTJSONErrorCodes, SnowflakeUtil, type GuildAuditLogsEntry } from "discord.js";
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, ButtonInteraction, StringSelectMenuBuilder, StringSelectMenuInteraction, ChatInputCommandInteraction, ModalSubmitInteraction, ModalBuilder, LabelBuilder, UserSelectMenuBuilder, TextInputBuilder, TextInputStyle, EmbedBuilder, ContainerBuilder, SeparatorBuilder, MessageFlags, PermissionFlagsBits as P, SlashCommandBuilder, TextDisplayBuilder } from "discord.js";
@@ -95,9 +96,10 @@ export async function handleHoneypotMessage(message: import("discord.js").Messag
     honeypotInFlight.delete(key);
   }
   if (failure) console.error(`Honeypot ${guild.id}/${message.author.id}: ${failure}`);
-  if (settings.log_channel_id) {
+  const route = logRoute(guild, "moderation");
+  if (route || settings.log_channel_id) {
     try {
-      const channel = await guild.channels.fetch(settings.log_channel_id);
+      const channel = await (route ? externalChannel(guild, route) : guild.channels.fetch(settings.log_channel_id!));
       if (!channel?.isSendable()) throw new Error("Moderation log channel unavailable");
       await sendLog(guild, channel, "moderation", { embeds: [new EmbedBuilder().setColor(0xf45f77).setDescription(
         `${outcome}: ${message.author.username}\nMod: ${message.client.user?.username || "Bot"}\nReason: Honeypot channel message\n${message.url}${failure ? `\n${failure}` : ""}`
@@ -199,10 +201,11 @@ export async function handleDiscordTimeout(entry: GuildAuditLogsEntry, guild: Gu
     INSERT INTO moderation_cases (guild_id,user_id,moderator_id,action,reason,created_at,discord_audit_entry_id)
     VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
   `).run(guild.id, targetId, executorId, applied ? "timeout" : "untimeout", recordedReason, entry.createdAt.toISOString(), entry.id);
-  if (!record.changes || !settings.log_channel_id) return;
+  const route = logRoute(guild, "moderation");
+  if (!record.changes || (!route && !settings.log_channel_id)) return;
 
   const [channel, member, moderator] = await Promise.all([
-    guild.channels.fetch(settings.log_channel_id),
+    (route ? externalChannel(guild, route) : guild.channels.fetch(settings.log_channel_id!)),
     guild.client.users.fetch(targetId).catch(() => null),
     entry.executor ?? guild.client.users.fetch(executorId).catch(() => null)
   ]);
@@ -711,9 +714,10 @@ export async function handleModerationCommand(interaction: ChatInputCommandInter
       }
     }
     let logStatus = "";
-    if (settings.log_channel_id) {
+    const route = logRoute(guild, "moderation");
+    if (route || settings.log_channel_id) {
       try {
-        const channel = await guild.channels.fetch(settings.log_channel_id);
+        const channel = await (route ? externalChannel(guild, route) : guild.channels.fetch(settings.log_channel_id!));
         if (!channel?.isSendable()) throw new Error("Log channel unavailable");
         const logTarget = action === "purge" ? `<#${interaction.channelId}>` : memberName === userId && userId
           ? (await interaction.client.users.fetch(userId).catch(() => null))?.username || userId : memberName;

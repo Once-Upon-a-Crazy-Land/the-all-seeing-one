@@ -1,3 +1,4 @@
+import { eligibleChannels, manages, type Route } from "./log-routes.js";
 import { economyTransactionDefaults } from "./db.js";
 import { ensureLogWebhook } from "./log-webhooks.js";
 import crypto from "node:crypto";
@@ -179,6 +180,54 @@ function canManage(req: Request, res: Response, next: NextFunction) {
     next();
   }).catch(next);
 }
+
+
+
+app.get("/api/guilds/:guildId/log-routes", requireUser, canManage, (req,res) => {
+  const id = String(req.params.guildId);
+  const routes = db.prepare("SELECT * FROM log_routes WHERE source=? OR destination=?").all(id,id) as Route[];
+  res.json(routes.map(r => ({
+    ...r, sourceName:bot.guilds.cache.get(r.source)?.name,
+    targetName:bot.guilds.cache.get(r.destination)?.name,
+    channelName:bot.guilds.cache.get(r.destination)?.channels.cache.get(r.channel)?.name
+  })));
+});
+
+app.get("/api/guilds/:guildId/log-channels", requireUser, canManage, async (req,res,next) => {
+  try {
+    const guild = bot.guilds.cache.get(String(req.params.guildId))!;
+    if (localGuilds.has(guild.id) || !await manages(guild,req.session!.user!.id))
+      return res.status(403).json({error:"Manage Server permission required"});
+    res.json(eligibleChannels(guild).map(c => ({id:c.id,name:c.name})));
+  } catch(error) { next(error); }
+});
+
+app.put("/api/guilds/:guildId/log-routes", requireUser, canManage, async (req,res,next) => {
+  try {
+    const guild = bot.guilds.cache.get(String(req.params.guildId))!;
+    const user = req.session!.user!.id;
+    if (req.headers.origin !== paymentOrigin || !req.is("application/json")) return res.sendStatus(403);
+    const {kind,destination,channel,source,disconnect} = req.body;
+    if (kind !== "moderation" && kind !== "economy") return res.sendStatus(400);
+    if (localGuilds.has(guild.id) || !await manages(guild,user))
+      return res.status(403).json({error:"Manage Server permission required"});
+    if (disconnect === true) {
+      db.prepare("DELETE FROM log_routes WHERE source=? AND kind=? AND destination=? AND channel=? AND (source=? OR destination=?)")
+        .run(source,kind,destination,channel,guild.id,guild.id);
+      return res.json({ok:true});
+    }
+    const target = bot.guilds.cache.get(destination);
+    if (!target || target.id === guild.id || localGuilds.has(destination) || !await manages(target,user))
+      return res.status(403).json({error:"You must manage both servers."});
+    const selected = eligibleChannels(target).get(channel);
+    if (!selected) return res.status(400).json({error:"Choose an available text channel."});
+    try { await ensureLogWebhook(target,selected,kind); }
+    catch { return res.status(400).json({error:"Could not create the log webhook. Check bot permissions."}); }
+    db.prepare("INSERT OR REPLACE INTO log_routes(source,kind,destination,channel) VALUES(?,?,?,?)")
+      .run(guild.id,kind,target.id,selected.id);
+    res.json({ok:true});
+  } catch(error) { next(error); }
+});
 
 const paymentOrigin = new URL(config.redirectUri).origin;
 

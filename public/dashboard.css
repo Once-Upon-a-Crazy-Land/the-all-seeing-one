@@ -2827,3 +2827,56 @@ textarea { scrollbar-width: none; }
   .embed-library > label { grid-template-rows: auto; gap: 8px; }
   .embed-preview-panel { position: static; }
 }
+
+.log-routing .routing-body {
+  display: grid;
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.log-routing .routing-actions,
+.log-routing .routing-body > p {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0;
+}
+.log-routing .routing-actions small {
+  flex: 1 1 300px;
+  color: #949ba4;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.log-routing .outline:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+.log-routing .form-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  margin-bottom: 0;
+}
+
+.settings-disclosure > summary.cardhead {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 16px;
+}
+.settings-disclosure > summary > .disclosure-icon {
+  flex: none;
+  width: 32px;
+  height: 32px;
+}
+.settings-disclosure > summary > .disclosure-icon + span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-disclosure > summary::after {
+  margin-left: auto;
+}
+@media (max-width: 540px) {
+  .settings-disclosure > summary.cardhead { gap: 12px; }
+  .settings-disclosure > summary > .disclosure-icon { width: 26px; height: 26px; }
+}

@@ -68,7 +68,7 @@ test('honeypot validation accepts text and announcement channels and refreshes p
 const source = ts.transpileModule(fs.readFileSync('src/moderation.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 function setup() {
   const db = new DatabaseSync(':memory:');
-  const context = { exports: {}, require: name => name === 'discord.js' ? discord : name === './log-webhooks.js' ? { sendLog: (_guild, channel, _kind, payload) => channel.send(payload) } : { db }, URL, setTimeout, clearTimeout, console: { error() {} } };
+  const context = { exports: {}, require: name => name === './log-routes.js' ? { logRoute: () => undefined } : name === 'discord.js' ? discord : name === './log-webhooks.js' ? { sendLog: (_guild, channel, _kind, payload) => channel.send(payload) } : { db }, URL, setTimeout, clearTimeout, console: { error() {} } };
   vm.createContext(context); vm.runInContext(source, context);
   const events = [], responses = [];
   let actorAllowed = true, botAllowed = true, dmFails = false, targetError = null, higherRole = false;
@@ -572,6 +572,7 @@ test('AutoMod records blocks and native timeouts and issues warnings only for op
     require: name => {
       if (name === 'discord.js') return discord;
       if (name === './moderation.js') return h.api;
+      if (name === './log-routes.js') return { logRoute: () => undefined };
       if (name === './log-webhooks.js') return { sendLog: (_guild, channel, _kind, payload) => channel.send(payload) };
       return { db: h.db };
     },

@@ -1,3 +1,4 @@
+import { logRoute, externalChannel } from "./log-routes.js";
 import {
   AutoModerationActionType as Action, AutoModerationRuleEventType as Event,
   AutoModerationRuleTriggerType as Trigger, DiscordAPIError, EmbedBuilder,
@@ -191,8 +192,9 @@ export async function handleAutoModAction(execution: AutoModerationActionExecuti
   const result = action.type === Action.Timeout
     ? recordAutoModTimeout(guild, userId, reason, (action.metadata.durationSeconds ?? 0) / 60)
     : await recordAutoModCase(guild, userId, reason, settings, actor, execution.content);
-  if (!settings.log_channel_id) return;
-  const channel = await guild.channels.fetch(settings.log_channel_id);
+  const route = logRoute(guild, "moderation");
+  if (!route && !settings.log_channel_id) return;
+  const channel = await (route ? externalChannel(guild, route) : guild.channels.fetch(settings.log_channel_id!));
   if (!channel?.isSendable()) throw new Error("Moderation log channel unavailable");
   const user = execution.user ?? await guild.client.users.fetch(userId).catch(() => null);
   const label = action.type === Action.Timeout ? "AutoMod timeout" : actor ? "AutoMod warning" : "AutoMod block";

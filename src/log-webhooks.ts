@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { PermissionFlagsBits, type Guild, type MessageCreateOptions, type WebhookMessageCreateOptions } from "discord.js";
+import { TextDisplayBuilder, PermissionFlagsBits, type Guild, type MessageCreateOptions, type WebhookMessageCreateOptions } from "discord.js";
 
 export type LogKind = "moderation" | "economy";
 const moderationAvatar = readFileSync("public/assets/modlogs.png");
@@ -29,8 +29,15 @@ export async function ensureLogWebhook(guild: Guild, channel: any, kind: LogKind
     try { return await lookup; } finally { if (pending.get(key) === lookup) pending.delete(key); }
 }
 export async function sendLog(guild: Guild, channel: any, kind: LogKind, payload: MessageCreateOptions) {
+  const target = channel.guild ?? guild;
+  if (target.id !== guild.id) {
+    const source = guild.name + " (" + guild.id + ")";
+    payload = kind === "economy"
+      ? { ...payload, components: [...(payload.components ?? []), new TextDisplayBuilder().setContent("-# Source • " + source)] }
+      : { ...payload, content: "Source • " + source };
+  }
   try {
-    const hook = await ensureLogWebhook(guild, channel, kind);
+    const hook = await ensureLogWebhook(target, channel, kind);
     return await hook.send({ ...payload, withComponents: true, username: kind === "moderation" ? "Crazyland Moderation" : "Crazyland Economy", avatarURL: kind === "moderation" ? undefined : guild.client.user.displayAvatarURL(), allowedMentions: { parse: [] } } as WebhookMessageCreateOptions);
   } catch (error) {
     console.error("Webhook log failed; sending as bot", error);

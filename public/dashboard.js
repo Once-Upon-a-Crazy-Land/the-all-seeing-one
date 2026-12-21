@@ -46,8 +46,104 @@ async function request(url, options) {
   }
   return json;
 }
-async function boot() { try { const [me,guilds,emojiData]=await Promise.all([request('/api/me'),request('/api/guilds'),request('/assets/emoji-data.json')]); unicodeEmojiGroups=Object.fromEntries(emojiData.categories.map(category=>[category.id,category.emojis.filter(id=>!excludedUnicodeEmojiIds.has(id)).map(id=>emojiData.emojis[id]).filter(Boolean).map(item=>({emoji:item.skins[0].native,unified:item.skins[0].unified.toLowerCase(),name:item.name,keywords:item.keywords||[]}))]));renderEmojiCategoryNav(); renderRailProfile(me); restoreSettingsDisclosures(me.id); const installed=await installedDashboardGuilds(guilds); renderServerRail(installed); if(!installed.length){$('#loading').innerHTML=`No manageable server has this bot installed yet.<br><a class="button" href="/invite">Add it to a server</a>`;return} await restoreDashboardView(me.id, installed); } catch(error){$('#loading').textContent=error.message} }
-async function loadGuild(id,preferredId,preferredEconomyId){ document.querySelectorAll('[data-module-toggle]').forEach(toggle=>toggle.disabled=true); $('#loading').classList.remove('hidden'); document.querySelectorAll('.panel').forEach(p=>p.classList.add('hidden')); state.guildId=id; syncServerRail(); state.data=await request(`/api/guilds/${id}/settings`); if(preferredEconomyId && state.data.economySystems.some(system=>system.id===preferredEconomyId))state.economySystemId=preferredEconomyId; state.systemId=preferredId&&state.data.systems.some(s=>s.id===preferredId)?preferredId:state.data.systems[0].id; $('#member-count').textContent=state.data.memberCount.toLocaleString(); const options=state.data.channels.map(c=>`<option value="${c.id}"># ${escapeHtml(c.name)}</option>`).join(''); const roleOptions=state.data.roles.map(r=>`<option value="${r.id}">@ ${escapeHtml(r.name)}</option>`).join(''); $('#channel').innerHTML='<option value="">Select a channel</option>'+options; $('#allowed-channels').innerHTML=options; $('#denied-channels').innerHTML=options; $('#allowed-roles').innerHTML=roleOptions; $('#denied-roles').innerHTML=roleOptions; renderPremium(); renderSystemSelect(); await selectSystem(state.systemId); $('#loading').classList.add('hidden'); $('#level-tabs').classList.remove('hidden'); $('#system-toolbar').classList.remove('hidden'); await showSection(document.querySelector('.tab.active')?.dataset.section||'levels'); }
+let logServers = [];
+let routeVersion = 0;
+async function renderLogRoutes(id) {
+  const version = ++routeVersion;
+  const current = () => version === routeVersion && id === state.guildId;
+  const url = '/api/guilds/' + id + '/log-routes';
+  const panels = {};
+  for (const kind of ['moderation','economy']) {
+    const card = document.getElementById(kind + '-routing');
+    panels[kind] = card.querySelector('.routing-body');
+    panels[kind].replaceChildren();
+    card.querySelector('.settings-disclosure-fields').textContent = 'Checking log destination…';
+  }
+  async function save(body, button) {
+    if (!current() || button.disabled) return;
+    button.disabled = true;
+    try {
+      await request(url, {method:'PUT', headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      if (current()) {
+        showSaveToast(body.disconnect ? 'External logging disconnected' : 'Log destination saved');
+        await renderLogRoutes(id);
+      }
+    } catch (error) {
+      if (current()) { button.disabled = false; showSaveToast(error.message,true); }
+    }
+  }
+  let routes;
+  try { routes = await request(url); }
+  catch {
+    if (current()) for (const panel of Object.values(panels)) panel.parentElement.querySelector('.settings-disclosure-fields').textContent = 'Could not load log settings. Reload to retry.';
+    return;
+  }
+  if (!current()) return;
+  for (const [kind,panel] of Object.entries(panels)) {
+    const active = routes.find(r => r.kind === kind && r.source === id);
+    const incoming = routes.filter(r => r.kind === kind && r.destination === id);
+    const status = panel.parentElement.querySelector('.settings-disclosure-fields');
+    status.textContent = (active
+      ? 'Sending to ' + (active.targetName || active.destination) + ' / #' + (active.channelName || active.channel)
+      : 'Send ' + (kind === 'economy' ? 'economy audit' : 'moderation') + ' logs to a separate admin server.') + (incoming.length ? ' · Receiving from ' + incoming.length : '');
+    for (const route of [active,...incoming].filter(Boolean)) {
+      const row = document.createElement('p');
+      row.textContent = route === active ? 'Outgoing logs ' : 'From ' + (route.sourceName || route.source) + ' → #' + (route.channelName || route.channel) + ' ';
+      const remove = document.createElement('button');
+      remove.className = 'outline';
+      remove.type = 'button';
+      remove.textContent = 'Disconnect';
+      remove.onclick = () => save({...route,disconnect:true},remove);
+      row.append(remove);
+      panel.append(row);
+    }
+    const server = document.createElement('select');
+    const channel = document.createElement('select');
+    server.setAttribute('aria-label','External log server');
+    channel.setAttribute('aria-label','External log channel');
+    server.add(new Option('Choose an admin server',''));
+    for (const g of logServers) if (g.id !== id) server.add(new Option(g.name,g.id));
+    const connect = document.createElement('button');
+    connect.className = 'outline';
+    connect.type = 'button';
+    connect.textContent = active ? 'Change destination' : 'Connect';
+    connect.disabled = channel.disabled = true;
+    channel.add(new Option('Choose a channel',''));
+    server.onchange = async () => {
+      const target = server.value;
+      connect.disabled = channel.disabled = true;
+      channel.replaceChildren(new Option(target ? 'Loading…' : 'Choose a channel',''));
+      if (!target) return;
+      try {
+        const list = await request('/api/guilds/' + target + '/log-channels');
+        if (!current() || target !== server.value) return;
+        channel.replaceChildren(new Option(list.length ? 'Choose a channel' : 'No eligible channels',''));
+        for (const c of list) channel.add(new Option('# ' + c.name,c.id));
+        channel.disabled = !list.length;
+      } catch(error) {
+        if (current() && target === server.value) channel.replaceChildren(new Option(error.message,''));
+      }
+    };
+    channel.onchange = () => connect.disabled = !channel.value;
+    connect.onclick = () => save({kind,destination:server.value,channel:channel.value},connect);
+    const help = document.createElement('small');
+    help.textContent = 'Add the bot to both servers. In the destination text channel, allow View Channel, Send Messages, Embed Links and Manage Webhooks.';
+    const grid = document.createElement('div');
+    grid.className = 'form-grid';
+    for (const [title,select] of [['Admin server',server],['Log channel',channel]]) {
+      const label = document.createElement('label');
+      label.append(title,select);
+      grid.append(label);
+    }
+    const actions = document.createElement('div');
+    actions.className = 'routing-actions';
+    actions.append(help,connect);
+    panel.append(grid,actions);
+  }
+}
+
+async function boot() { try { const [me,guilds,emojiData]=await Promise.all([request('/api/me'),request('/api/guilds'),request('/assets/emoji-data.json')]); unicodeEmojiGroups=Object.fromEntries(emojiData.categories.map(category=>[category.id,category.emojis.filter(id=>!excludedUnicodeEmojiIds.has(id)).map(id=>emojiData.emojis[id]).filter(Boolean).map(item=>({emoji:item.skins[0].native,unified:item.skins[0].unified.toLowerCase(),name:item.name,keywords:item.keywords||[]}))]));renderEmojiCategoryNav(); renderRailProfile(me); restoreSettingsDisclosures(me.id); const installed=await installedDashboardGuilds(guilds); logServers=installed;renderServerRail(installed); if(!installed.length){$('#loading').innerHTML=`No manageable server has this bot installed yet.<br><a class="button" href="/invite">Add it to a server</a>`;return} await restoreDashboardView(me.id, installed); } catch(error){$('#loading').textContent=error.message} }
+async function loadGuild(id,preferredId,preferredEconomyId){ document.querySelectorAll('[data-module-toggle]').forEach(toggle=>toggle.disabled=true); $('#loading').classList.remove('hidden'); document.querySelectorAll('.panel').forEach(p=>p.classList.add('hidden')); state.guildId=id; syncServerRail(); void renderLogRoutes(id); state.data=await request(`/api/guilds/${id}/settings`); if(preferredEconomyId && state.data.economySystems.some(system=>system.id===preferredEconomyId))state.economySystemId=preferredEconomyId; state.systemId=preferredId&&state.data.systems.some(s=>s.id===preferredId)?preferredId:state.data.systems[0].id; $('#member-count').textContent=state.data.memberCount.toLocaleString(); const options=state.data.channels.map(c=>`<option value="${c.id}"># ${escapeHtml(c.name)}</option>`).join(''); const roleOptions=state.data.roles.map(r=>`<option value="${r.id}">@ ${escapeHtml(r.name)}</option>`).join(''); $('#channel').innerHTML='<option value="">Select a channel</option>'+options; $('#allowed-channels').innerHTML=options; $('#denied-channels').innerHTML=options; $('#allowed-roles').innerHTML=roleOptions; $('#denied-roles').innerHTML=roleOptions; renderPremium(); renderSystemSelect(); await selectSystem(state.systemId); $('#loading').classList.add('hidden'); $('#level-tabs').classList.remove('hidden'); $('#system-toolbar').classList.remove('hidden'); await showSection(document.querySelector('.tab.active')?.dataset.section||'levels'); }
 function renderModuleStatuses(){
   const data = state.data;
   const statuses = {
@@ -2459,7 +2555,7 @@ async function loadModeration(){
   if(!state.guildId||!state.data)return;
   const guildId=state.guildId,requestId=++moderationRequestId;
   moderationLoadedGuild=null;
-  const controls=()=>[...document.querySelectorAll('#moderation-enabled,#moderation input,#moderation select,#moderation .warning-rule-remove,#add-warning-rule')]
+  const controls=()=>[...document.querySelectorAll('#moderation-enabled,#moderation input,#moderation select:not(.log-routing select),#moderation .warning-rule-remove,#add-warning-rule')]
     .filter(control=>!control.closest('[data-moderation-content="automod"]'));
   controls().forEach(control=>control.disabled=true);
   await flushModerationSave();

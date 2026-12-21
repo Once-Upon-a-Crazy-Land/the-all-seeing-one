@@ -1,3 +1,4 @@
+import { logRoute, externalChannel } from "./log-routes.js";
 import { sendLog } from "./log-webhooks.js";
 import { shopPremiumPauses, systemAvailable } from "./premium.js";
 import { AttachmentBuilder } from "discord.js";
@@ -290,8 +291,9 @@ type EconomyInteraction = ChatInputCommandInteraction | ModalSubmitInteraction |
 
 async function audit(interaction: EconomyInteraction, title: string, text: string, icon = economyEmoji) {
   const id = settingsFor(interaction.guildId!).money_audit_channel_id;
-  if (!id) return;
-  const channel = interaction.guild?.channels.cache.get(id);
+  if (!interaction.guild) return;
+  const route = logRoute(interaction.guild, "economy");
+  const channel = route ? externalChannel(interaction.guild, route) : id ? interaction.guild.channels.cache.get(id) : undefined;
   if (!channel?.isSendable()) return;
   const container = new ContainerBuilder()
     .setAccentColor(0xf45f77)
@@ -304,8 +306,9 @@ async function audit(interaction: EconomyInteraction, title: string, text: strin
 }
 async function auditPurchase(interaction: EconomyInteraction, item: ShopItem, paid: string) {
   const id = settingsFor(interaction.guildId!).money_audit_channel_id;
-  if (!id) return;
-  const channel = interaction.guild?.channels.cache.get(id);
+  if (!interaction.guild) return;
+  const route = logRoute(interaction.guild, "economy");
+  const channel = route ? externalChannel(interaction.guild, route) : id ? interaction.guild.channels.cache.get(id) : undefined;
   if (!channel?.isSendable()) return;
   const container = new ContainerBuilder()
     .setAccentColor(0xf45f77)

@@ -48,3 +48,22 @@ test('webhook setup reports missing channel permissions before creating a webhoo
   await assert.rejects(api.ensureLogWebhook(guild,channel,'moderation'), /View Channel and Manage Webhooks/);
   assert.equal(created,false);
 });
+
+test('external webhook uses destination permissions and labels both log formats', async () => {
+  const api = harness();
+  const client = {user:{id:'bot',displayAvatarURL:()=> 'avatar'}};
+  const source = {id:'123',name:'Community',client};
+  const guild = {id:'456',client,members:{fetchMe:async()=> 'destination member'}};
+  const sent = [];
+  const channel = {
+    id:'staff',guild,
+    permissionsFor:member=>({has:()=> member === 'destination member'}),
+    fetchWebhooks:async()=>[],
+    createWebhook:async()=>({send:async payload=>sent.push(payload)}),
+    send:async()=>assert.fail('unexpected fallback')
+  };
+  await api.sendLog(source,channel,'moderation',{embeds:[]});
+  await api.sendLog(source,channel,'economy',{components:[]});
+  assert.equal(sent[0].content,'Source • Community (123)');
+  assert.match(sent[1].components[0].toJSON().content,/Community \(123\)/);
+});
